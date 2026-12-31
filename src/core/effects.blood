@@ -1,4 +1,4 @@
-namespace bloodraft.core
+namespace clot.core
 
 /// Monotonic integer-nanosecond clock effect.
 pub service Clock {

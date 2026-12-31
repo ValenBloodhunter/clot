@@ -1,4 +1,4 @@
-namespace bloodraft
+namespace clot
 
 /// Write text to stdout, reporting any I/O error cleanly to stderr.
 priv fn write_stdout(msg: str) -> u8 needs { std.sys.Stdio } {
@@ -7,7 +7,7 @@ priv fn write_stdout(msg: str) -> u8 needs { std.sys.Stdio } {
         0
     } catch {
         e => {
-            std.sys.Stdio.eprintln("bloodraft: stdout error: $e")
+            std.sys.Stdio.eprintln("clot: stdout error: $e")
             1
         }
     }
@@ -20,41 +20,41 @@ priv fn parse_u64_arg(s: str, fallback: u64) -> u64 {
 }
 
 priv fn run_cli_sim(seed: u64, ticks: u64) -> u8 needs { std.sys.Stdio } {
-    let res = bloodraft.verify.verify_single_seed(seed, ticks, true, false)
+    let res = clot.verify.verify_single_seed(seed, ticks, true, false)
     let status = if res.passed { "PASS" } else { "FAIL" }
     write_stdout("sim seed=$seed ticks=$ticks status=$status commits=${res.commits} power_cuts=${res.power_cuts} restarts=${res.restarts} trace_hash=${res.trace_hash}\n")
 }
 
 priv fn run_cli_replay(seed: u64) -> u8 needs { std.sys.Stdio } {
-    let r1 = bloodraft.verify.verify_single_seed(seed, 120, true, false)
-    let r2 = bloodraft.verify.verify_single_seed(seed, 120, true, false)
+    let r1 = clot.verify.verify_single_seed(seed, 120, true, false)
+    let r2 = clot.verify.verify_single_seed(seed, 120, true, false)
     let deterministic = r1.trace_hash == r2.trace_hash && r1.commits == r2.commits
     let status = if r1.passed && deterministic { "PASS (BIT-EXACT)" } else { "MISMATCH" }
     write_stdout("replay seed=$seed status=$status commits=${r1.commits} power_cuts=${r1.power_cuts} trace_hash=${r1.trace_hash}\n")
 }
 
 priv fn run_cli_verify(count: u64) -> u8 needs { std.sys.Stdio } {
-    let report = bloodraft.verify.verify_batch(1000, count, 120)
+    let report = clot.verify.verify_batch(1000, count, 120)
     let rc = write_stdout("verify seeds=${report.total_seeds} passed=${report.passed_seeds} failed=${report.failed_seeds} commits=${report.total_commits} power_cuts=${report.total_power_cuts} restarts=${report.total_restarts}\n")
     if report.failed_seeds > 0 { 1 } else { rc }
 }
 
 priv fn run_cli_bench() -> u8 needs { std.sys.Stdio } {
-    let r = bloodraft.bench.run_benchmarks(200, 500)
-    write_stdout("${bloodraft.bench.format_report(r)}\n")
+    let r = clot.bench.run_benchmarks(200, 500)
+    write_stdout("${clot.bench.format_report(r)}\n")
 }
 
-/// CLI entry point for BloodRaft (`sim`, `verify`, `bench`, `replay <seed>`, `shrink <seed>`).
+/// CLI entry point for Clot (`sim`, `verify`, `bench`, `replay <seed>`, `shrink <seed>`).
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     if args.len() == 0 {
         return write_stdout(
-            "BloodRaft — Crash-Safe Raft Engine with Deterministic Simulation\n"
+            "Clot — Crash-Safe Raft Engine with Deterministic Simulation\n"
         )
     }
     let cmd = args[0]
     match cmd {
-        "version" => write_stdout("bloodraft 0.1.0\n")
+        "version" => write_stdout("clot 0.1.0\n")
         "sim" => {
             let seed = if args.len() > 1 { parse_u64_arg(args[1], 42) } else { 42 }
             let ticks = if args.len() > 2 { parse_u64_arg(args[2], 120) } else { 120 }
@@ -72,11 +72,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         "shrink" => {
             let seed = if args.len() > 1 { parse_u64_arg(args[1], 42) } else { 42 }
             let inject = args.len() > 2 && args[2] == "--inject-bug"
-            let res = bloodraft.verify.shrink_failing_seed(seed, 160, inject)
+            let res = clot.verify.shrink_failing_seed(seed, 160, inject)
             write_stdout("shrink seed=$seed original_ticks=${res.original_ticks} minimal_ticks=${res.minimal_ticks} violation=${res.violation}\n")
         }
         _ => {
-            std.sys.Stdio.eprintln("bloodraft: unknown command '$cmd' (expected: sim|verify|bench|replay|shrink|version)")
+            std.sys.Stdio.eprintln("clot: unknown command '$cmd' (expected: sim|verify|bench|replay|shrink|version)")
             1
         }
     }

@@ -1,7 +1,7 @@
-namespace bloodraft.core
+namespace clot.core
 
-/// WAL record magic header ("BRAF" in little-endian).
-pub const WAL_MAGIC: u32 = 0x46415242
+/// WAL record magic header ("CLOT" in little-endian).
+pub const WAL_MAGIC: u32 = 0x544F4C43
 
 /// Size of each WAL frame header: magic(4) + len(4) + crc32(4).
 pub const WAL_HEADER_BYTES: u64 = 12

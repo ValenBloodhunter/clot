@@ -1,4 +1,4 @@
-namespace bloodraft
+namespace clot
 
 test "smoke: toolchain works" {
     let a: u64 = 40

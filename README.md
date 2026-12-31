@@ -1,4 +1,4 @@
-# BloodRaft
+# Clot
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/ValenBloodhunter/clot/actions/workflows/ci.yml/badge.svg)](https://github.com/ValenBloodhunter/clot/actions/workflows/ci.yml)
@@ -10,7 +10,7 @@
 
 ## Architecture: One Raft Core, Four `needs` Effects
 
-BloodRaft uses Blood's explicit `needs` effect system (`Clock`, `Network`, `Storage`, `Rng`) so the **exact same `RaftNode` implementation** runs untouched across deterministic simulation, formal invariant verification, benchmarks, the native GPU visualizer, and the browser WASM build—zero mocks bypassing real state transitions and zero floating-point arithmetic in consensus, WAL, or virtual timing.
+Clot uses Blood's explicit `needs` effect system (`Clock`, `Network`, `Storage`, `Rng`) so the **exact same `RaftNode` implementation** runs untouched across deterministic simulation, formal invariant verification, benchmarks, the native GPU visualizer, and the browser WASM build—zero mocks bypassing real state transitions and zero floating-point arithmetic in consensus, WAL, or virtual timing.
 
 ```mermaid
 flowchart TB
@@ -45,7 +45,7 @@ Every simulation tick across **1,000+ randomized chaos fault seeds** (combining 
 
 ## Measured Benchmarks
 
-Measured locally with `make bench` (`blood run --release bloodraft.main -- bench`, Blood `0.0.28`, Clang 22, Linux x86-64):
+Measured locally with `make bench` (`blood run --release clot.main -- bench`, Blood `0.0.28`, Clang 22, Linux x86-64):
 
 | Benchmark | Workload | Measured Result |
 |---|---|---|
@@ -53,7 +53,7 @@ Measured locally with `make bench` (`blood run --release bloodraft.main -- bench
 | **End-to-End Replicated Commits** | 500 5-node KV `Put` commits (Raft + binary RPC codec + CRC32 WAL) | **29,836 commits/sec** (16 ms total) |
 | **Commit Latency (`min / p50`)** | Full 5-node consensus round-trip | **13.7 us / 33.2 us** (13,666 ns / 33,233 ns) |
 | **Commit Latency (`p99 / p99.9 / max`)** | Full 5-node consensus round-trip | **50.3 us / 61.5 us / 78.8 us** |
-| **WASM Binary Size** | `blood build bloodraft --target wasm32-unknown-unknown --emit cdylib` | **184 KB** (`web/bloodraft.wasm`) |
+| **WASM Binary Size** | `blood build clot --target wasm32-unknown-unknown --emit cdylib` | **184 KB** (`web/clot.wasm`) |
 
 ---
 
@@ -91,10 +91,10 @@ python3 -m http.server -d web 8080
 Every run is driven by a single 64-bit seed (`u64`). Replay any seed bit-for-bit or run the counterexample shrinker:
 
 ```sh
-blood run --release bloodraft.main -- sim 1365
-blood run --release bloodraft.main -- replay 1365
-blood run --release bloodraft.main -- verify 1000
-blood run --release bloodraft.main -- shrink 42 --inject-bug
+blood run --release clot.main -- sim 1365
+blood run --release clot.main -- replay 1365
+blood run --release clot.main -- verify 1000
+blood run --release clot.main -- shrink 42 --inject-bug
 ```
 
 ---

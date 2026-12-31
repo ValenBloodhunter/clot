@@ -31,7 +31,7 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Compile BloodRaft to WebAssembly
+      - name: Compile Clot to WebAssembly
         run: make wasm
 
       - name: Upload Pages artifact

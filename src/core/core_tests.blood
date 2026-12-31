@@ -1,4 +1,4 @@
-namespace bloodraft.core
+namespace clot.core
 
 test "core: crc32 standard check vector" {
     // IEEE 802.3 CRC32("123456789") == 0xCBF43926

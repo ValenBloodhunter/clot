@@ -1,6 +1,6 @@
-# Contributing to BloodRaft
+# Contributing to Clot
 
-Thank you for your interest in **BloodRaft**!
+Thank you for your interest in **Clot**!
 
 ## Prerequisites
 
@@ -44,12 +44,12 @@ Thank you for your interest in **BloodRaft**!
 
 ## Reproducing a Deterministic Failure Seed
 
-Every simulation run in BloodRaft is driven by a single 64-bit integer seed (`u64`) with integer-nanosecond virtual time and zero floating-point consensus logic.
+Every simulation run in Clot is driven by a single 64-bit integer seed (`u64`) with integer-nanosecond virtual time and zero floating-point consensus logic.
 
 If a test or invariant check reports a failing seed `S`:
 
 ```sh
-blood run bloodraft.main -- replay <SEED>
+blood run clot.main -- replay <SEED>
 ```
 
 Running the same seed twice is guaranteed to produce a bit-for-bit identical event trace, commit log, and state hash.

@@ -1,4 +1,4 @@
-namespace bloodraft.core
+namespace clot.core
 
 /// Current consensus role of a Raft node.
 @derive(Copy, Eq, Show)

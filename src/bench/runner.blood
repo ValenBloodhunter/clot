@@ -1,4 +1,4 @@
-namespace bloodraft.bench
+namespace clot.bench
 
 /// Measured benchmark results (all integer values, zero floating-point).
 @derive(Copy, Eq, Show)
@@ -27,28 +27,28 @@ priv fn percentile_ns(sorted: [u64], permille: u64) -> u64 {
 pub fn run_benchmarks(seed_count: u64, commit_count: u64) -> BenchReport {
     // 1. Fault-seed throughput benchmark (5-node chaos + full invariant checks)
     let t0 = std.perf.now_ns()
-    let batch = bloodraft.verify.verify_batch(5000, seed_count, 80)
+    let batch = clot.verify.verify_batch(5000, seed_count, 80)
     let t1 = std.perf.now_ns()
     let seeds_elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
     let seeds_per_sec = (batch.total_seeds * 1_000_000_000) / seeds_elapsed_ns
 
     // 2. End-to-end 5-node replicated commit throughput & latency histogram
-    let cfg = bloodraft.sim.SimConfig {
+    let cfg = clot.sim.SimConfig {
         seed: 424242,
         cluster_size: 5,
         tick_ns: 10_000_000,
-        raft: bloodraft.core.RaftConfig { snapshot_threshold: 64 },
-        net: bloodraft.sim.NetConfig {
+        raft: clot.core.RaftConfig { snapshot_threshold: 64 },
+        net: clot.sim.NetConfig {
             min_latency_ns: 5_000_000,
             max_latency_ns: 10_000_000,
             drop_pct: 0,
             dup_pct: 0,
             reorder_pct: 0,
         },
-        faults: bloodraft.sim.FaultConfig { enabled: false },
+        faults: clot.sim.FaultConfig { enabled: false },
         record_frames: false,
     }
-    let sim = bloodraft.sim.SimCluster.new(cfg)
+    let sim = clot.sim.SimCluster.new(cfg)
 
     // Elect a stable leader before timing commits
     while sim.find_leader() is .None {
@@ -62,7 +62,7 @@ pub fn run_benchmarks(seed_count: u64, commit_count: u64) -> BenchReport {
 
     for seq in 1..=commit_count {
         let op_t0 = std.perf.now_ns()
-        if sim.submit(bloodraft.core.Command.Put {
+        if sim.submit(clot.core.Command.Put {
             key: "bench_${seq % 32}",
             value: "val_$seq",
             client_id: 1,
@@ -85,7 +85,7 @@ pub fn run_benchmarks(seed_count: u64, commit_count: u64) -> BenchReport {
     let commits_elapsed_ns = if c_end > c_start { c_end - c_start } else { 1 }
     let commits_per_sec = (committed_total * 1_000_000_000) / commits_elapsed_ns
 
-    bloodraft.sim.SimCluster.close(move sim)
+    clot.sim.SimCluster.close(move sim)
 
     latencies.sort()
     let min_ns = if latencies.len() > 0 { latencies[0] } else { 0 }
@@ -111,7 +111,7 @@ pub fn format_report(r: BenchReport) -> str {
     let seeds_ms = r.seeds_elapsed_ns / 1_000_000
     let commits_ms = r.commits_elapsed_ns / 1_000_000
     """
-    === BloodRaft Deterministic Benchmark ===
+    === Clot Deterministic Benchmark ===
     Chaos Fault Seeds : ${r.seeds_run} seeds in ${seeds_ms} ms (${r.seeds_per_sec} seeds/sec)
     Replicated Commits: ${r.commits_run} commits in ${commits_ms} ms (${r.commits_per_sec} commits/sec)
     Commit Latency    : min=${r.min_ns} ns | p50=${r.p50_ns} ns | p99=${r.p99_ns} ns | p99.9=${r.p999_ns} ns | max=${r.max_ns} ns

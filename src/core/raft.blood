@@ -1,4 +1,4 @@
-namespace bloodraft.core
+namespace clot.core
 
 /// Configuration parameters for a Raft node (all timings in integer nanoseconds).
 @derive(Copy, Eq, Show)

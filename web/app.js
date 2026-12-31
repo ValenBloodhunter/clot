@@ -1,4 +1,4 @@
-// Thin host Canvas renderer for BloodRaft WASM (zero Raft or simulation logic in JS).
+// Thin host Canvas renderer for Clot WASM (zero Raft or simulation logic in JS).
 
 const CANVAS = document.getElementById("raft-canvas");
 const CTX = CANVAS.getContext("2d");
@@ -101,7 +101,7 @@ function decodeFrame(bytes) {
 
 function readState() {
   if (!wasm || simHandle === 0n) return null;
-  const n = wasm.br_get_state(simHandle, statePtr, STATE_BUF_CAP) >>> 0;
+  const n = wasm.clot_get_state(simHandle, statePtr, STATE_BUF_CAP) >>> 0;
   const view = new Uint8Array(wasm.memory.buffer, statePtr, n);
   return decodeFrame(view);
 }
@@ -257,7 +257,7 @@ CANVAS.addEventListener("click", (ev) => {
   // Check node click first
   for (let i = 0; i < n; i++) {
     if (Math.hypot(x - pts[i].x, y - pts[i].y) <= NODE_RADIUS + 8) {
-      wasm.br_toggle_node(simHandle, i);
+      wasm.clot_toggle_node(simHandle, i);
       latestFrame = readState();
       render(latestFrame);
       return;
@@ -267,7 +267,7 @@ CANVAS.addEventListener("click", (ev) => {
   for (let a = 0; a < n; a++) {
     for (let b = a + 1; b < n; b++) {
       if (distToSegment(x, y, pts[a].x, pts[a].y, pts[b].x, pts[b].y) <= 10) {
-        wasm.br_toggle_link(simHandle, a, b);
+        wasm.clot_toggle_link(simHandle, a, b);
         latestFrame = readState();
         render(latestFrame);
         return;
@@ -278,11 +278,11 @@ CANVAS.addEventListener("click", (ev) => {
 
 function resetSeed(seedNum) {
   if (!wasm) return;
-  if (simHandle !== 0n) wasm.br_destroy(simHandle);
-  simHandle = wasm.br_create(BigInt(seedNum));
+  if (simHandle !== 0n) wasm.clot_destroy(simHandle);
+  simHandle = wasm.clot_create(BigInt(seedNum));
   writeSeq = 1;
-  wasm.br_set_drop_pct(simHandle, Number(document.getElementById("rng-loss").value));
-  wasm.br_set_chaos(simHandle, chaosOn ? 1 : 0);
+  wasm.clot_set_drop_pct(simHandle, Number(document.getElementById("rng-loss").value));
+  wasm.clot_set_chaos(simHandle, chaosOn ? 1 : 0);
   latestFrame = readState();
   render(latestFrame);
 }
@@ -293,7 +293,7 @@ function loop() {
     const stepNow = Math.floor(frameAccum);
     if (stepNow >= 1) {
       frameAccum -= stepNow;
-      wasm.br_step(simHandle, stepNow);
+      wasm.clot_step(simHandle, stepNow);
       latestFrame = readState();
       render(latestFrame);
     }
@@ -302,7 +302,7 @@ function loop() {
 }
 
 async function init() {
-  const resp = await fetch("bloodraft.wasm");
+  const resp = await fetch("clot.wasm");
   const bytes = await resp.arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes, {});
   wasm = instance.exports;
@@ -322,20 +322,20 @@ document.getElementById("btn-step").onclick = () => {
   if (!wasm) return;
   playing = false;
   document.getElementById("btn-play").textContent = "Resume";
-  wasm.br_step(simHandle, 1);
+  wasm.clot_step(simHandle, 1);
   latestFrame = readState();
   render(latestFrame);
 };
 document.getElementById("btn-write").onclick = () => {
   if (!wasm) return;
-  wasm.br_submit_put(simHandle, writeSeq % 5, writeSeq);
+  wasm.clot_submit_put(simHandle, writeSeq % 5, writeSeq);
   writeSeq++;
   latestFrame = readState();
   render(latestFrame);
 };
 document.getElementById("btn-heal").onclick = () => {
   if (!wasm) return;
-  wasm.br_heal_all(simHandle);
+  wasm.clot_heal_all(simHandle);
   latestFrame = readState();
   render(latestFrame);
 };
@@ -343,7 +343,7 @@ document.getElementById("btn-chaos").onclick = (e) => {
   chaosOn = !chaosOn;
   e.target.textContent = chaosOn ? "Chaos: ON" : "Chaos: OFF";
   e.target.className = chaosOn ? "danger" : "";
-  if (wasm) wasm.br_set_chaos(simHandle, chaosOn ? 1 : 0);
+  if (wasm) wasm.clot_set_chaos(simHandle, chaosOn ? 1 : 0);
 };
 document.getElementById("rng-speed").oninput = (e) => {
   const v = Number(e.target.value) / 10;
@@ -353,7 +353,7 @@ document.getElementById("rng-speed").oninput = (e) => {
 document.getElementById("rng-loss").oninput = (e) => {
   const v = Number(e.target.value);
   document.getElementById("lbl-loss").textContent = `${v}%`;
-  if (wasm) wasm.br_set_drop_pct(simHandle, v);
+  if (wasm) wasm.clot_set_drop_pct(simHandle, v);
 };
 document.getElementById("btn-seed").onclick = () => {
   const s = Math.max(1, Number(document.getElementById("inp-seed").value) || 42);

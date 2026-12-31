@@ -1,4 +1,4 @@
-namespace bloodraft.ui
+namespace clot.ui
 
 /// Compact binary state encoder for the WASM host bridge (zero Raft logic in JS).
 /// Layout:
@@ -7,9 +7,9 @@ namespace bloodraft.ui
 /// - Links: `N*N` bytes (0 or 1)
 /// - Nodes: `N` variable records (fixed 60B + `recent_len * 4B`)
 /// - Packets: `P` records of 12B each
-pub fn encode_ui_frame(sim: bloodraft.sim.SimCluster) -> Vec<u8> {
+pub fn encode_ui_frame(sim: clot.sim.SimCluster) -> Vec<u8> {
     let frame = sim.snapshot_frame()
-    let inv_ok: u8 = if bloodraft.verify.check_all_safety(sim) is .None { 1 } else { 0 }
+    let inv_ok: u8 = if clot.verify.check_all_safety(sim) is .None { 1 } else { 0 }
     let n_nodes: u8 = frame.nodes.len().to_u8()
     let max_pkts: u64 = std.num.min(frame.packets.len(), 128)
     let n_pkts: u16 = max_pkts.to_u16()
@@ -71,66 +71,66 @@ pub fn encode_ui_frame(sim: bloodraft.sim.SimCluster) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Create a new 5-node BloodRaft simulation driven by `seed`. Returns an opaque handle.
-@export("br_create")
-pub fn br_create(seed: u64) -> u64 {
-    let cfg = bloodraft.sim.SimConfig {
+/// Create a new 5-node Clot simulation driven by `seed`. Returns an opaque handle.
+@export("clot_create")
+pub fn clot_create(seed: u64) -> u64 {
+    let cfg = clot.sim.SimConfig {
         seed,
         cluster_size: 5,
         tick_ns: 10_000_000,
-        raft: bloodraft.core.RaftConfig { snapshot_threshold: 24 },
-        net: bloodraft.sim.NetConfig {
+        raft: clot.core.RaftConfig { snapshot_threshold: 24 },
+        net: clot.sim.NetConfig {
             min_latency_ns: 40_000_000,
             max_latency_ns: 90_000_000,
             drop_pct: 0,
             dup_pct: 0,
             reorder_pct: 0,
         },
-        faults: bloodraft.sim.FaultConfig { enabled: false },
+        faults: clot.sim.FaultConfig { enabled: false },
         record_frames: false,
     }
-    let sim = bloodraft.sim.SimCluster.new(cfg)
+    let sim = clot.sim.SimCluster.new(cfg)
     std.hot.box_new(move sim)
 }
 
 /// Destroy a simulation handle and free all backing memory.
-@export("br_destroy")
-pub fn br_destroy(handle: u64) {
-    if std.hot.try_box_into_inner<bloodraft.sim.SimCluster>(handle) is .Some(sim) {
-        bloodraft.sim.SimCluster.close(move sim)
+@export("clot_destroy")
+pub fn clot_destroy(handle: u64) {
+    if std.hot.try_box_into_inner<clot.sim.SimCluster>(handle) is .Some(sim) {
+        clot.sim.SimCluster.close(move sim)
     }
 }
 
 /// Advance the simulation by `ticks` deterministic ticks.
 /// Returns `1` if all Raft safety invariants hold, `0` if any violation is detected.
-@export("br_step")
-pub fn br_step(handle: u64, ticks: u32) -> u32 {
-    std.hot.try_with_box_mut<bloodraft.sim.SimCluster, u32>(handle) { mut sim =>
+@export("clot_step")
+pub fn clot_step(handle: u64, ticks: u32) -> u32 {
+    std.hot.try_with_box_mut<clot.sim.SimCluster, u32>(handle) { mut sim =>
         sim.run_ticks(ticks.to_u64())
-        if bloodraft.verify.check_all_safety(sim) is .None { 1 } else { 0 }
+        if clot.verify.check_all_safety(sim) is .None { 1 } else { 0 }
     } ?? 0
 }
 
 /// Toggle a node between Alive and Crashed (mid-WAL power cut on crash, WAL recovery on restart).
-@export("br_toggle_node")
-pub fn br_toggle_node(handle: u64, node_id: u32) {
-    let _ = std.hot.try_with_box_mut<bloodraft.sim.SimCluster, ()>(handle) { mut sim =>
+@export("clot_toggle_node")
+pub fn clot_toggle_node(handle: u64, node_id: u32) {
+    let _ = std.hot.try_with_box_mut<clot.sim.SimCluster, ()>(handle) { mut sim =>
         sim.toggle_node_alive(node_id.to_u64())
     }
 }
 
 /// Toggle a bidirectional network link between nodes `a` and `b` (network partition).
-@export("br_toggle_link")
-pub fn br_toggle_link(handle: u64, a: u32, b: u32) {
-    let _ = std.hot.try_with_box_mut<bloodraft.sim.SimCluster, ()>(handle) { mut sim =>
+@export("clot_toggle_link")
+pub fn clot_toggle_link(handle: u64, a: u32, b: u32) {
+    let _ = std.hot.try_with_box_mut<clot.sim.SimCluster, ()>(handle) { mut sim =>
         sim.toggle_link(a.to_u64(), b.to_u64())
     }
 }
 
 /// Heal all network partitions and restart all crashed nodes.
-@export("br_heal_all")
-pub fn br_heal_all(handle: u64) {
-    let _ = std.hot.try_with_box_mut<bloodraft.sim.SimCluster, ()>(handle) { mut sim =>
+@export("clot_heal_all")
+pub fn clot_heal_all(handle: u64) {
+    let _ = std.hot.try_with_box_mut<clot.sim.SimCluster, ()>(handle) { mut sim =>
         sim.heal_all()
         for i in 0..sim.nodes.len() {
             if !sim.alive[i] {
@@ -141,19 +141,19 @@ pub fn br_heal_all(handle: u64) {
 }
 
 /// Set virtual network packet drop probability in percent (`0..=100`).
-@export("br_set_drop_pct")
-pub fn br_set_drop_pct(handle: u64, pct: u32) {
-    let _ = std.hot.try_with_box_mut<bloodraft.sim.SimCluster, ()>(handle) { mut sim =>
+@export("clot_set_drop_pct")
+pub fn clot_set_drop_pct(handle: u64, pct: u32) {
+    let _ = std.hot.try_with_box_mut<clot.sim.SimCluster, ()>(handle) { mut sim =>
         sim.set_drop_pct(pct.to_u64())
     }
 }
 
 /// Enable or disable automatic chaos fault injection (`1` = on, `0` = off).
-@export("br_set_chaos")
-pub fn br_set_chaos(handle: u64, enabled: u32) {
-    let _ = std.hot.try_with_box_mut<bloodraft.sim.SimCluster, ()>(handle) { mut sim =>
+@export("clot_set_chaos")
+pub fn clot_set_chaos(handle: u64, enabled: u32) {
+    let _ = std.hot.try_with_box_mut<clot.sim.SimCluster, ()>(handle) { mut sim =>
         if enabled != 0 {
-            sim.config.faults = bloodraft.sim.FaultConfig.chaos()
+            sim.config.faults = clot.sim.FaultConfig.chaos()
         } else {
             sim.config.faults.enabled = false
         }
@@ -162,10 +162,10 @@ pub fn br_set_chaos(handle: u64, enabled: u32) {
 
 /// Submit a client KV write `Put("k<key_num>", "v<val_num>")` to the current leader.
 /// Returns the proposed 1-based log index, or `0` if no leader is currently elected.
-@export("br_submit_put")
-pub fn br_submit_put(handle: u64, key_num: u32, val_num: u32) -> u64 {
-    std.hot.try_with_box_mut<bloodraft.sim.SimCluster, u64>(handle) { mut sim =>
-        let cmd = bloodraft.core.Command.Put {
+@export("clot_submit_put")
+pub fn clot_submit_put(handle: u64, key_num: u32, val_num: u32) -> u64 {
+    std.hot.try_with_box_mut<clot.sim.SimCluster, u64>(handle) { mut sim =>
+        let cmd = clot.core.Command.Put {
             key: "k$key_num",
             value: "v$val_num",
             client_id: 1,
@@ -176,9 +176,9 @@ pub fn br_submit_put(handle: u64, key_num: u32, val_num: u32) -> u64 {
 }
 
 /// Write the current binary UI state snapshot into `out`, returning the number of bytes written.
-@export("br_get_state")
-pub fn br_get_state(handle: u64, mut out: [u8]) -> u32 {
-    std.hot.try_with_box<bloodraft.sim.SimCluster, u32>(handle) { sim =>
+@export("clot_get_state")
+pub fn clot_get_state(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<clot.sim.SimCluster, u32>(handle) { sim =>
         let encoded = encode_ui_frame(sim)
         let n = std.num.min(encoded.len(), out.len())
         for i in 0..n {
@@ -189,11 +189,11 @@ pub fn br_get_state(handle: u64, mut out: [u8]) -> u32 {
 }
 
 test "ui: wasm bridge encodes valid binary state frame" {
-    let h = br_create(42)
-    defer br_destroy(h)
-    let ok = br_step(h, 40)
+    let h = clot_create(42)
+    defer clot_destroy(h)
+    let ok = clot_step(h, 40)
     assert ok == 1
     let buf = Vec.filled(4096, 0u8)
-    let written = br_get_state(h, mut buf)
+    let written = clot_get_state(h, mut buf)
     assert written >= 40
 }

@@ -1,4 +1,4 @@
-namespace bloodraft.core
+namespace clot.core
 
 /// Minimal in-memory harness for isolated Raft unit tests (Milestone 3).
 priv struct TestHarness {

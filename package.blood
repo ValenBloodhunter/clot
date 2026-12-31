@@ -1,8 +1,8 @@
 Package {
-    name: "bloodraft"
+    name: "clot"
     version: "0.1.0"
-    entry: "bloodraft.main"
-    ffi: Ffi { symbols: ["br_*"] }
+    entry: "clot.main"
+    ffi: Ffi { symbols: ["clot_*"] }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

@@ -1,4 +1,4 @@
-namespace bloodraft.verify
+namespace clot.verify
 
 /// Result of running a single deterministic verification seed.
 @derive(Eq, Show)
@@ -34,15 +34,15 @@ pub fn verify_single_seed(
     chaos_enabled: bool,
     inject_bug: bool,
 ) -> VerifyOutcome {
-    let cfg = bloodraft.sim.SimConfig {
+    let cfg = clot.sim.SimConfig {
         seed,
         cluster_size: 5,
         tick_ns: 10_000_000,
-        raft: bloodraft.core.RaftConfig {
+        raft: clot.core.RaftConfig {
             snapshot_threshold: 24,
             inject_commit_bug: inject_bug,
         },
-        net: bloodraft.sim.NetConfig {
+        net: clot.sim.NetConfig {
             min_latency_ns: 5_000_000,
             max_latency_ns: 30_000_000,
             drop_pct: if chaos_enabled { 6 } else { 0 },
@@ -50,14 +50,14 @@ pub fn verify_single_seed(
             reorder_pct: if chaos_enabled { 10 } else { 0 },
         },
         faults: if chaos_enabled {
-            bloodraft.sim.FaultConfig.chaos()
+            clot.sim.FaultConfig.chaos()
         } else {
-            bloodraft.sim.FaultConfig { enabled: false }
+            clot.sim.FaultConfig { enabled: false }
         },
         record_frames: false,
     }
 
-    let sim = bloodraft.sim.SimCluster.new(cfg)
+    let sim = clot.sim.SimCluster.new(cfg)
     let hist = HistoryRecorder.new()
     let seq: u64 = 1
 
@@ -76,7 +76,7 @@ pub fn verify_single_seed(
                 restarts: sim.total_restarts,
                 trace_hash: sim.trace.trace_hash,
             }
-            bloodraft.sim.SimCluster.close(move sim)
+            clot.sim.SimCluster.close(move sim)
             return out
         }
 
@@ -84,9 +84,9 @@ pub fn verify_single_seed(
         if t % 15 == 0 {
             let key = "k${seq % 4}"
             let cmd = match seq % 3 {
-                0 => bloodraft.core.Command.Get { key, client_id: 1, seq_no: seq }
-                1 => bloodraft.core.Command.Put { key, value: "v$seq", client_id: 1, seq_no: seq }
-                _ => bloodraft.core.Command.Cas {
+                0 => clot.core.Command.Get { key, client_id: 1, seq_no: seq }
+                1 => clot.core.Command.Put { key, value: "v$seq", client_id: 1, seq_no: seq }
+                _ => clot.core.Command.Cas {
                     key,
                     expected: .Some("v${seq - 1}"),
                     new_value: "cas$seq",
@@ -131,12 +131,12 @@ pub fn verify_single_seed(
                 restarts: sim.total_restarts,
                 trace_hash: sim.trace.trace_hash,
             }
-            bloodraft.sim.SimCluster.close(move sim)
+            clot.sim.SimCluster.close(move sim)
             return out
         }
 
         if !probe_submitted || (r >= probe_submitted_at + 40) {
-            let probe_cmd = bloodraft.core.Command.Put {
+            let probe_cmd = clot.core.Command.Put {
                 key: "liveness",
                 value: "ok",
                 client_id: 99,
@@ -175,7 +175,7 @@ pub fn verify_single_seed(
             restarts: sim.total_restarts,
             trace_hash: sim.trace.trace_hash,
         }
-        bloodraft.sim.SimCluster.close(move sim)
+        clot.sim.SimCluster.close(move sim)
         return out
     }
 
@@ -191,7 +191,7 @@ pub fn verify_single_seed(
             restarts: sim.total_restarts,
             trace_hash: sim.trace.trace_hash,
         }
-        bloodraft.sim.SimCluster.close(move sim)
+        clot.sim.SimCluster.close(move sim)
         return out
     }
 
@@ -205,7 +205,7 @@ pub fn verify_single_seed(
         restarts: sim.total_restarts,
         trace_hash: sim.trace.trace_hash,
     }
-    bloodraft.sim.SimCluster.close(move sim)
+    clot.sim.SimCluster.close(move sim)
     out
 }
 
@@ -302,21 +302,21 @@ test "verify: 1000 randomized chaos fault seeds pass all Raft safety, WAL, linea
 }
 
 test "verify: WAL random mid-write truncation never corrupts previously synced state" {
-    let rng = bloodraft.core.SplitMix64.new(0xCAFEBABE)
+    let rng = clot.core.SplitMix64.new(0xCAFEBABE)
     for trial in 0..200 {
         let wal = std.bytes.Bytes.new()
         let term = 1 + (trial % 7)
-        wal.push_bytes(bloodraft.core.encode_wal_record(bloodraft.core.WalRecord.Meta {
+        wal.push_bytes(clot.core.encode_wal_record(clot.core.WalRecord.Meta {
             current_term: term,
             voted_for: .Some(trial % 5),
         }))
         let n_entries = 1 + (trial % 6)
         for idx in 1..=n_entries {
-            wal.push_bytes(bloodraft.core.encode_wal_record(bloodraft.core.WalRecord.AppendEntry(
-                bloodraft.core.LogEntry {
+            wal.push_bytes(clot.core.encode_wal_record(clot.core.WalRecord.AppendEntry(
+                clot.core.LogEntry {
                     index: idx,
                     term,
-                    command: bloodraft.core.Command.Put {
+                    command: clot.core.Command.Put {
                         key: "k$idx",
                         value: "v$trial",
                         client_id: 1,
@@ -326,11 +326,11 @@ test "verify: WAL random mid-write truncation never corrupts previously synced s
             )))
         }
         let synced_len = wal.len()
-        let torn = bloodraft.core.encode_wal_record(bloodraft.core.WalRecord.AppendEntry(
-            bloodraft.core.LogEntry {
+        let torn = clot.core.encode_wal_record(clot.core.WalRecord.AppendEntry(
+            clot.core.LogEntry {
                 index: n_entries + 1,
                 term,
-                command: bloodraft.core.Command.Put {
+                command: clot.core.Command.Put {
                     key: "torn",
                     value: "uncommitted",
                     client_id: 1,
@@ -343,7 +343,7 @@ test "verify: WAL random mid-write truncation never corrupts previously synced s
             wal.push_byte(torn[b])
         }
 
-        let rec = bloodraft.core.recover_wal(wal)
+        let rec = clot.core.recover_wal(wal)
         assert rec.truncated_tail
         assert rec.valid_bytes == synced_len
         assert rec.state.current_term == term

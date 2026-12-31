@@ -1,4 +1,4 @@
-namespace bloodraft.sim
+namespace clot.sim
 
 /// Chaos fault injection schedule parameters (probabilities in permille 0..1000).
 @derive(Copy, Eq, Show)
@@ -46,7 +46,7 @@ pub fn sample_fault(
     cfg: FaultConfig,
     cluster_size: u64,
     alive: [bool],
-    mut rng: bloodraft.core.SplitMix64,
+    mut rng: clot.core.SplitMix64,
 ) -> FaultAction {
     if !cfg.enabled || cluster_size < 3 { return FaultAction.None }
 

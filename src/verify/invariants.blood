@@ -1,4 +1,4 @@
-namespace bloodraft.verify
+namespace clot.verify
 
 /// Structured description of any violated Raft safety, liveness, or linearizability invariant.
 @derive(Eq, Show)
@@ -12,7 +12,7 @@ pub enum InvariantViolation {
 }
 
 /// 1. Election Safety: at most one leader can be elected in any given term across the timeline.
-pub fn check_election_safety(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+pub fn check_election_safety(sim: clot.sim.SimCluster) -> Option<InvariantViolation> {
     let seen = sim.leaders_seen
     for i in 0..seen.len() {
         for j in (i + 1)..seen.len() {
@@ -30,7 +30,7 @@ pub fn check_election_safety(sim: bloodraft.sim.SimCluster) -> Option<InvariantV
 
 /// 2. Log Matching: if two logs contain an entry with the same index and term,
 /// then the logs are identical in all preceding overlapping entries.
-pub fn check_log_matching(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+pub fn check_log_matching(sim: clot.sim.SimCluster) -> Option<InvariantViolation> {
     let n = sim.nodes.len()
     for a in 0..n {
         for b in (a + 1)..n {
@@ -78,12 +78,12 @@ pub fn check_log_matching(sim: bloodraft.sim.SimCluster) -> Option<InvariantViol
 
 /// 3. Leader Completeness: every entry committed in a previous term must be present
 /// in the log (or compacted snapshot) of every leader elected in a higher term.
-pub fn check_leader_completeness(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+pub fn check_leader_completeness(sim: clot.sim.SimCluster) -> Option<InvariantViolation> {
     let committed_keys = sim.committed_by_index.keys_view()
     for i in 0..sim.nodes.len() {
         if !sim.alive[i] { continue }
         let node = sim.nodes[i]
-        if node.role != bloodraft.core.Role.Leader { continue }
+        if node.role != clot.core.Role.Leader { continue }
 
         for k in 0..committed_keys.len() {
             let idx = committed_keys[k]
@@ -110,7 +110,7 @@ pub fn check_leader_completeness(sim: bloodraft.sim.SimCluster) -> Option<Invari
 
 /// 4. State Machine Safety: no two servers ever apply different commands at the same
 /// log index, and any two alive servers with the same `last_applied` have identical KV state hashes.
-pub fn check_state_machine_safety(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+pub fn check_state_machine_safety(sim: clot.sim.SimCluster) -> Option<InvariantViolation> {
     let n = sim.nodes.len()
     for a in 0..n {
         for b in (a + 1)..n {
@@ -155,7 +155,7 @@ pub fn check_state_machine_safety(sim: bloodraft.sim.SimCluster) -> Option<Invar
 }
 
 /// Run all 4 core Raft safety invariants on the current cluster state.
-pub fn check_all_safety(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+pub fn check_all_safety(sim: clot.sim.SimCluster) -> Option<InvariantViolation> {
     if check_election_safety(sim) is .Some(v) { return .Some(v) }
     if check_log_matching(sim) is .Some(v) { return .Some(v) }
     if check_leader_completeness(sim) is .Some(v) { return .Some(v) }

@@ -1,4 +1,4 @@
-namespace bloodraft.sim
+namespace clot.sim
 
 priv fn run_chaotic_scenario(seed: u64) -> (u64, u64, u64) {
     let cfg = SimConfig {
@@ -19,7 +19,7 @@ priv fn run_chaotic_scenario(seed: u64) -> (u64, u64, u64) {
     for t in 0..160 {
         sim.step()
         if t % 12 == 0 {
-            let _ = sim.submit(bloodraft.core.Command.Put {
+            let _ = sim.submit(clot.core.Command.Put {
                 key: "k${seq % 5}",
                 value: "v$seq",
                 client_id: 1,
@@ -62,7 +62,7 @@ test "sim: 5-node cluster elects leader, survives leader kill + power cut, and c
     assert leader1 is .Some(_)
 
     // 2. Submit writes and replicate
-    let _ = sim.submit(bloodraft.core.Command.Put { key: "alpha", value: "1", client_id: 1, seq_no: 1 })
+    let _ = sim.submit(clot.core.Command.Put { key: "alpha", value: "1", client_id: 1, seq_no: 1 })
     sim.run_ticks(30)
 
     // 3. Power-cut the leader!
@@ -76,7 +76,7 @@ test "sim: 5-node cluster elects leader, survives leader kill + power cut, and c
     assert leader2 is .Some(_)
     assert leader2 != leader1
 
-    let beta_idx = sim.submit(bloodraft.core.Command.Put { key: "beta", value: "2", client_id: 1, seq_no: 2 })
+    let beta_idx = sim.submit(clot.core.Command.Put { key: "beta", value: "2", client_id: 1, seq_no: 2 })
     assert beta_idx is .Some(_)
     sim.run_ticks(80)
 

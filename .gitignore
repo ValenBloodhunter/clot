@@ -2,7 +2,7 @@
 /build/
 /dist/
 /target/
-/bloodraft
+/clot
 *.wasm
 *.o
 *.a

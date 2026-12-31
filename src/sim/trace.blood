@@ -1,10 +1,10 @@
-namespace bloodraft.sim
+namespace clot.sim
 
 /// Compact per-node state snapshot for deterministic trace replay and UI rendering.
 @derive(Eq, Show)
 pub struct NodeSnapshot {
     pub id: u64
-    pub role: bloodraft.core.Role
+    pub role: clot.core.Role
     pub alive: bool
     pub term: u64
     pub commit_index: u64
@@ -55,7 +55,7 @@ pub struct TraceRecorder {
 pub fn TraceRecorder.new(record_frames: bool) -> TraceRecorder {
     TraceRecorder {
         enabled: record_frames,
-        trace_hash: bloodraft.core.FNV1A_OFFSET,
+        trace_hash: clot.core.FNV1A_OFFSET,
         event_count: 0,
         frames: [],
     }
@@ -63,9 +63,9 @@ pub fn TraceRecorder.new(record_frames: bool) -> TraceRecorder {
 
 pub fn TraceRecorder.record_tick(mut tr: TraceRecorder, frame: TraceFrame) {
     let h = tr.trace_hash
-    h = bloodraft.core.fnv1a_64_u64(h, frame.tick)
-    h = bloodraft.core.fnv1a_64_u64(h, frame.now_ns)
-    h = bloodraft.core.fnv1a_64_u64(h, frame.total_commits)
+    h = clot.core.fnv1a_64_u64(h, frame.tick)
+    h = clot.core.fnv1a_64_u64(h, frame.now_ns)
+    h = clot.core.fnv1a_64_u64(h, frame.total_commits)
     for i in 0..frame.nodes.len() {
         let n = frame.nodes[i]
         let role_num: u64 = match n.role {
@@ -73,13 +73,13 @@ pub fn TraceRecorder.record_tick(mut tr: TraceRecorder, frame: TraceFrame) {
             .Candidate => 1
             .Leader => 2
         }
-        h = bloodraft.core.fnv1a_64_u64(h, n.id)
-        h = bloodraft.core.fnv1a_64_u64(h, role_num)
-        h = bloodraft.core.fnv1a_64_u64(h, if n.alive { 1 } else { 0 })
-        h = bloodraft.core.fnv1a_64_u64(h, n.term)
-        h = bloodraft.core.fnv1a_64_u64(h, n.commit_index)
-        h = bloodraft.core.fnv1a_64_u64(h, n.last_log_index)
-        h = bloodraft.core.fnv1a_64_u64(h, n.kv_hash)
+        h = clot.core.fnv1a_64_u64(h, n.id)
+        h = clot.core.fnv1a_64_u64(h, role_num)
+        h = clot.core.fnv1a_64_u64(h, if n.alive { 1 } else { 0 })
+        h = clot.core.fnv1a_64_u64(h, n.term)
+        h = clot.core.fnv1a_64_u64(h, n.commit_index)
+        h = clot.core.fnv1a_64_u64(h, n.last_log_index)
+        h = clot.core.fnv1a_64_u64(h, n.kv_hash)
     }
     tr.trace_hash = h
     tr.event_count += 1

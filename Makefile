@@ -21,14 +21,14 @@ verify:
 	$(BLOOD) test $(TEST_ENGINE) -k verify
 
 bench:
-	$(BLOOD) run --release bloodraft.main -- bench
+	$(BLOOD) run --release clot.main -- bench
 
 ui:
-	$(BLOOD) run bloodraft.ui.app.main
+	$(BLOOD) run clot.ui.app.main
 
 wasm:
 	mkdir -p $(BUILD_DIR) web
-	$(BLOOD) build bloodraft --target wasm32-unknown-unknown --emit cdylib -o web/bloodraft.wasm
+	$(BLOOD) build clot --target wasm32-unknown-unknown --emit cdylib -o web/clot.wasm
 
 clean:
-	rm -rf $(BUILD_DIR) web/bloodraft.wasm bloodraft *.wal *.trace
+	rm -rf $(BUILD_DIR) web/clot.wasm clot *.wal *.trace

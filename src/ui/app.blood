@@ -1,4 +1,4 @@
-namespace bloodraft.ui.app
+namespace clot.ui.app
 
 /// Interactive messages for the native GPU-accelerated 5-node Raft visualizer.
 @derive(Copy, Eq)
@@ -18,7 +18,7 @@ pub enum Msg {
 
 /// Application state owning a live deterministic `SimCluster`.
 pub struct AppState {
-    pub sim: bloodraft.sim.SimCluster
+    pub sim: clot.sim.SimCluster
     pub seed: u64
     pub playing: bool
     pub ticks_per_frame: u64
@@ -26,26 +26,26 @@ pub struct AppState {
     pub chaos_on: bool
     pub write_seq: u64
     pub invariants_ok: bool
-    pub frame: bloodraft.sim.TraceFrame
+    pub frame: clot.sim.TraceFrame
 }
 
-priv fn make_sim(seed: u64) -> bloodraft.sim.SimCluster {
-    let cfg = bloodraft.sim.SimConfig {
+priv fn make_sim(seed: u64) -> clot.sim.SimCluster {
+    let cfg = clot.sim.SimConfig {
         seed,
         cluster_size: 5,
         tick_ns: 10_000_000,
-        raft: bloodraft.core.RaftConfig { snapshot_threshold: 24 },
-        net: bloodraft.sim.NetConfig {
+        raft: clot.core.RaftConfig { snapshot_threshold: 24 },
+        net: clot.sim.NetConfig {
             min_latency_ns: 40_000_000,
             max_latency_ns: 90_000_000,
             drop_pct: 0,
             dup_pct: 0,
             reorder_pct: 0,
         },
-        faults: bloodraft.sim.FaultConfig { enabled: false },
+        faults: clot.sim.FaultConfig { enabled: false },
         record_frames: false,
     }
-    bloodraft.sim.SimCluster.new(cfg)
+    clot.sim.SimCluster.new(cfg)
 }
 
 priv fn AppState.new(seed: u64) -> AppState {
@@ -75,7 +75,7 @@ priv fn pentagon_pt(idx: u64) -> ui.canvas.Pt {
     }
 }
 
-priv fn role_color(alive: bool, role: bloodraft.core.Role) -> ui.Color {
+priv fn role_color(alive: bool, role: clot.core.Role) -> ui.Color {
     if !alive { return ui.Color.from_rgb(0xF43F5E, 0.85) }
     match role {
         .Leader => ui.Color.from_rgb(0xF5B942, 1.0)
@@ -105,7 +105,7 @@ priv fn draw_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.
     c.tri_solid(p0, p2, p3, ink, 0u32)
 }
 
-priv fn paint_cluster(frame: bloodraft.sim.TraceFrame, mut c: ui.canvas.Ctx) {
+priv fn paint_cluster(frame: clot.sim.TraceFrame, mut c: ui.canvas.Ctx) {
     let n = frame.nodes.len()
     if n == 0 { return }
 
@@ -150,7 +150,7 @@ priv fn paint_cluster(frame: bloodraft.sim.TraceFrame, mut c: ui.canvas.Ctx) {
 
         c.ring(center, 28.0, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 4.0, ink: col })
 
-        if nd.alive && nd.role != bloodraft.core.Role.Leader && nd.election_progress_permille > 0 {
+        if nd.alive && nd.role != clot.core.Role.Leader && nd.election_progress_permille > 0 {
             let frac: f32 = nd.election_progress_permille.to_f32() / 1000.0
             c.ring(
                 center,
@@ -199,7 +199,7 @@ priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { gap: 10.0, pad: ui.Insets.all(14.0) }) { mut v =>
         // Header bar
         v.row("hdr", ui.Box { gap: 12.0 }) { mut v =>
-            v.label("BloodRaft — Native GPU 5-Node Raft Visualizer")
+            v.label("Clot — Native GPU 5-Node Raft Visualizer")
             let status_txt = if s.invariants_ok { "ALL INVARIANTS HOLDING" } else { "INVARIANT VIOLATION" }
             v.row("pill", ui.Box { style: pill_style }) { mut v =>
                 v.label(status_txt)
@@ -264,7 +264,7 @@ priv fn update_app(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Tick => {
             if s.playing {
                 s.sim.run_ticks(s.ticks_per_frame)
-                s.invariants_ok = bloodraft.verify.check_all_safety(s.sim) is .None
+                s.invariants_ok = clot.verify.check_all_safety(s.sim) is .None
                 s.frame = s.sim.snapshot_frame()
             }
             cmds.after(std.time.millis(32), Msg.Tick)
@@ -278,11 +278,11 @@ priv fn update_app(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .StepOnce => {
             s.playing = false
             s.sim.run_ticks(1)
-            s.invariants_ok = bloodraft.verify.check_all_safety(s.sim) is .None
+            s.invariants_ok = clot.verify.check_all_safety(s.sim) is .None
             s.frame = s.sim.snapshot_frame()
         }
         .SendWrite => {
-            let cmd = bloodraft.core.Command.Put {
+            let cmd = clot.core.Command.Put {
                 key: "k${s.write_seq % 5}",
                 value: "v${s.write_seq}",
                 client_id: 1,
@@ -304,7 +304,7 @@ priv fn update_app(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleChaos => {
             s.chaos_on = !s.chaos_on
             if s.chaos_on {
-                s.sim.config.faults = bloodraft.sim.FaultConfig.chaos()
+                s.sim.config.faults = clot.sim.FaultConfig.chaos()
             } else {
                 s.sim.config.faults.enabled = false
             }
@@ -330,12 +330,12 @@ priv fn update_app(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.seed += 1
             let next_sim = make_sim(s.seed)
             let old_sim = std.mem.replace(mut s.sim, move next_sim)
-            bloodraft.sim.SimCluster.close(move old_sim)
+            clot.sim.SimCluster.close(move old_sim)
             s.write_seq = 1
             s.invariants_ok = true
             s.sim.set_drop_pct(s.drop_pct)
             if s.chaos_on {
-                s.sim.config.faults = bloodraft.sim.FaultConfig.chaos()
+                s.sim.config.faults = clot.sim.FaultConfig.chaos()
             }
             s.frame = s.sim.snapshot_frame()
         }
@@ -346,6 +346,6 @@ priv fn update_app(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 pub fn main() -> u8 {
     provide { ui.WindowHost } {
         let initial = AppState.new(42)
-        ui.app.run("BloodRaft — 5-Node Visualizer", 920.0, 540.0, move initial, draw_app, update_app)
+        ui.app.run("Clot — 5-Node Visualizer", 920.0, 540.0, move initial, draw_app, update_app)
     }
 }

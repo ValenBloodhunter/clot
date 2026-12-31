@@ -1,4 +1,4 @@
-namespace bloodraft.core
+namespace clot.core
 
 /// Pure integer IEEE 802.3 CRC32 checksum (polynomial 0xEDB88320).
 @overflow(wrap)

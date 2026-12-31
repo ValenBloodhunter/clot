@@ -1,4 +1,4 @@
-namespace bloodraft.core
+namespace clot.core
 
 /// Deterministic replicated KV state machine with client request deduplication.
 pub struct KvStore {

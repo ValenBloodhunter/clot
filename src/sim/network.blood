@@ -1,4 +1,4 @@
-namespace bloodraft.sim
+namespace clot.sim
 
 /// Configuration for the deterministic virtual network (all latencies in integer ns).
 @derive(Copy, Eq, Show)
@@ -105,10 +105,10 @@ pub fn VirtualNetwork.enqueue(
     to: u64,
     payload: Vec<u8>,
     now_ns: u64,
-    mut rng: bloodraft.core.SplitMix64,
+    mut rng: clot.core.SplitMix64,
 ) {
     net.total_sent += 1
-    let kind_tag: u8 = match try bloodraft.core.decode_rpc(payload) {
+    let kind_tag: u8 = match try clot.core.decode_rpc(payload) {
         .Ok(m) => m.kind_tag()
         .Err(_) => 0
     }

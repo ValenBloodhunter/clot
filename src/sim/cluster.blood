@@ -1,4 +1,4 @@
-namespace bloodraft.sim
+namespace clot.sim
 
 /// Configuration for a single-seed deterministic Raft cluster simulation.
 @derive(Copy, Eq, Show)
@@ -7,7 +7,7 @@ pub struct SimConfig {
     pub cluster_size: u64 = 5
     /// Virtual clock step per simulation tick in integer nanoseconds (default 10ms).
     pub tick_ns: u64 = 10_000_000
-    pub raft: bloodraft.core.RaftConfig = bloodraft.core.RaftConfig {}
+    pub raft: clot.core.RaftConfig = clot.core.RaftConfig {}
     pub net: NetConfig = NetConfig {}
     pub faults: FaultConfig = FaultConfig {}
     pub record_frames: bool = false
@@ -27,7 +27,7 @@ pub fn SimDisk.new() -> SimDisk {
 pub struct SimEnv {
     pub now_ns: u64
     pub active_node_skew_ns: u64
-    pub rng: bloodraft.core.SplitMix64
+    pub rng: clot.core.SplitMix64
     pub net: VirtualNetwork
     pub disks: Vec<SimDisk>
 }
@@ -40,28 +40,28 @@ priv fn SimEnv.new(cfg: SimConfig) -> SimEnv {
     SimEnv {
         now_ns: 0,
         active_node_skew_ns: 0,
-        rng: bloodraft.core.SplitMix64.new(cfg.seed),
+        rng: clot.core.SplitMix64.new(cfg.seed),
         net: VirtualNetwork.new(cfg.cluster_size, cfg.net),
         disks,
     }
 }
 
 /// Effect layer providing deterministic virtual time (with per-node clock skew).
-pub layer Clock.Sim(env_box: u64): bloodraft.core.Clock {
+pub layer Clock.Sim(env_box: u64): clot.core.Clock {
     fn now_ns() -> u64 {
         std.hot.with_box<SimEnv, u64>(env_box) { e => e.now_ns + e.active_node_skew_ns }
     }
 }
 
 /// Effect layer providing single-seed deterministic PRNG.
-pub layer Rng.Sim(env_box: u64): bloodraft.core.Rng {
+pub layer Rng.Sim(env_box: u64): clot.core.Rng {
     fn next_u64() -> u64 {
         std.hot.with_box_mut<SimEnv, u64>(env_box) { mut e => e.rng.next_u64() }
     }
 }
 
 /// Effect layer routing binary-framed RPCs through the virtual network.
-pub layer Network.Sim(env_box: u64): bloodraft.core.Network {
+pub layer Network.Sim(env_box: u64): clot.core.Network {
     fn send(from: u64, to: u64, payload: Vec<u8>) {
         std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e =>
             let now = e.now_ns
@@ -73,15 +73,15 @@ pub layer Network.Sim(env_box: u64): bloodraft.core.Network {
 }
 
 /// Effect layer providing crash-safe append-only WAL storage per node.
-pub layer Storage.Sim(env_box: u64): bloodraft.core.Storage {
-    fn append_wal(node_id: u64, record: Vec<u8>) fails { bloodraft.core.StorageError } {
+pub layer Storage.Sim(env_box: u64): clot.core.Storage {
+    fn append_wal(node_id: u64, record: Vec<u8>) fails { clot.core.StorageError } {
         std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e =>
             for i in 0..record.len() {
                 e.disks[node_id].unsynced_wal.push(record[i])
             }
         }
     }
-    fn sync_wal(node_id: u64) fails { bloodraft.core.StorageError } {
+    fn sync_wal(node_id: u64) fails { clot.core.StorageError } {
         std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e =>
             let ulen = e.disks[node_id].unsynced_wal.len()
             for i in 0..ulen {
@@ -91,10 +91,10 @@ pub layer Storage.Sim(env_box: u64): bloodraft.core.Storage {
             e.disks[node_id].unsynced_wal.clear()
         }
     }
-    fn read_wal(node_id: u64) -> Vec<u8> fails { bloodraft.core.StorageError } {
+    fn read_wal(node_id: u64) -> Vec<u8> fails { clot.core.StorageError } {
         std.hot.with_box<SimEnv, Vec<u8>>(env_box) { e => e.disks[node_id].synced_wal.clone() }
     }
-    fn replace_wal(node_id: u64, data: Vec<u8>) fails { bloodraft.core.StorageError } {
+    fn replace_wal(node_id: u64, data: Vec<u8>) fails { clot.core.StorageError } {
         std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e =>
             e.disks[node_id].synced_wal = data.clone()
             e.disks[node_id].unsynced_wal.clear()
@@ -115,14 +115,14 @@ pub struct LeaderRecord {
 pub struct CommitRecord {
     pub index: u64
     pub term: u64
-    pub command: bloodraft.core.Command
+    pub command: clot.core.Command
 }
 
 /// Complete 3-to-5 node discrete-event Raft simulator driven by a single 64-bit seed.
 pub struct SimCluster {
     pub config: SimConfig
     pub env_box: u64
-    pub nodes: Vec<bloodraft.core.RaftNode>
+    pub nodes: Vec<clot.core.RaftNode>
     pub alive: Vec<bool>
     pub clock_skews_ns: Vec<u64>
     pub tick_count: u64
@@ -137,7 +137,7 @@ pub struct SimCluster {
 /// Construct a deterministic `SimCluster` from `cfg`. Call `SimCluster.close(move sim)` when done.
 pub fn SimCluster.new(cfg: SimConfig) -> SimCluster {
     let env_box = std.hot.box_new(SimEnv.new(cfg))
-    let nodes: Vec<bloodraft.core.RaftNode> = []
+    let nodes: Vec<clot.core.RaftNode> = []
     let skews: Vec<u64> = []
 
     provide {
@@ -148,13 +148,13 @@ pub fn SimCluster.new(cfg: SimConfig) -> SimCluster {
     } {
         for i in 0..cfg.cluster_size {
             let skew = if cfg.faults.enabled && cfg.faults.max_clock_skew_ns > 0 {
-                bloodraft.core.rng_range(0, cfg.faults.max_clock_skew_ns)
+                clot.core.rng_range(0, cfg.faults.max_clock_skew_ns)
             } else {
                 0
             }
             skews.push(skew)
             std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e => e.active_node_skew_ns = skew }
-            nodes.push(bloodraft.core.RaftNode.new(i, cfg.cluster_size, cfg.raft))
+            nodes.push(clot.core.RaftNode.new(i, cfg.cluster_size, cfg.raft))
         }
         std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e => e.active_node_skew_ns = 0 }
     }
@@ -189,7 +189,7 @@ pub fn SimCluster.find_leader(sim: SimCluster) -> Option<u64> {
     let best_id: Option<u64> = .None
     let best_term: u64 = 0
     for i in 0..sim.nodes.len() {
-        if sim.alive[i] && sim.nodes[i].role == bloodraft.core.Role.Leader {
+        if sim.alive[i] && sim.nodes[i].role == clot.core.Role.Leader {
             if best_id is .None || sim.nodes[i].current_term >= best_term {
                 best_id = .Some(i)
                 best_term = sim.nodes[i].current_term
@@ -200,7 +200,7 @@ pub fn SimCluster.find_leader(sim: SimCluster) -> Option<u64> {
 }
 
 /// Submit a client command to the current leader (if one is alive).
-pub fn SimCluster.submit(mut sim: SimCluster, move cmd: bloodraft.core.Command) -> Option<u64> {
+pub fn SimCluster.submit(mut sim: SimCluster, move cmd: clot.core.Command) -> Option<u64> {
     let .Some(leader_id) = sim.find_leader() else { return .None }
     let env_box = sim.env_box
     let skew = sim.clock_skews_ns[leader_id]
@@ -213,7 +213,7 @@ pub fn SimCluster.submit(mut sim: SimCluster, move cmd: bloodraft.core.Command) 
     } {
         std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e => e.active_node_skew_ns = skew }
         res = sim.nodes[leader_id].propose(move cmd) catch {
-            bloodraft.core.StorageError.IoFailed | bloodraft.core.StorageError.CorruptWal => .None
+            clot.core.StorageError.IoFailed | clot.core.StorageError.CorruptWal => .None
         }
         std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e => e.active_node_skew_ns = 0 }
     }
@@ -230,7 +230,7 @@ pub fn SimCluster.crash_node(mut sim: SimCluster, node_id: u64, power_cut: bool)
         std.hot.with_box_mut<SimEnv, ()>(sim.env_box) { mut e =>
             // Discard unsynced buffer and append a torn partial WAL frame to synced_wal.
             e.disks[node_id].unsynced_wal.clear()
-            let junk = bloodraft.core.encode_wal_record(bloodraft.core.WalRecord.Meta {
+            let junk = clot.core.encode_wal_record(clot.core.WalRecord.Meta {
                 current_term: 999999,
                 voted_for: .Some(0),
             })
@@ -260,9 +260,9 @@ pub fn SimCluster.restart_node(mut sim: SimCluster, node_id: u64) {
         Storage.Sim(env_box),
     } {
         std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e => e.active_node_skew_ns = skew }
-        let recovered = bloodraft.core.RaftNode.recover(node_id, cluster_size, rcfg) catch {
-            bloodraft.core.StorageError.IoFailed | bloodraft.core.StorageError.CorruptWal => {
-                bloodraft.core.RaftNode.new(node_id, cluster_size, rcfg)
+        let recovered = clot.core.RaftNode.recover(node_id, cluster_size, rcfg) catch {
+            clot.core.StorageError.IoFailed | clot.core.StorageError.CorruptWal => {
+                clot.core.RaftNode.new(node_id, cluster_size, rcfg)
             }
         }
         sim.nodes[node_id] = recovered
@@ -305,7 +305,7 @@ priv fn SimCluster.observe_safety_history(mut sim: SimCluster) {
     for i in 0..sim.nodes.len() {
         if !sim.alive[i] { continue }
         let n = sim.nodes[i]
-        if n.role == bloodraft.core.Role.Leader {
+        if n.role == clot.core.Role.Leader {
             let already = false
             for j in 0..sim.leaders_seen.len() {
                 let rec = sim.leaders_seen[j]
@@ -346,7 +346,7 @@ pub fn SimCluster.snapshot_frame(sim: SimCluster) -> TraceFrame {
         let n = sim.nodes[i]
         if n.commit_index > max_commit { max_commit = n.commit_index }
         let node_now = now + sim.clock_skews_ns[i]
-        let prog: u64 = if !sim.alive[i] || n.role == bloodraft.core.Role.Leader {
+        let prog: u64 = if !sim.alive[i] || n.role == clot.core.Role.Leader {
             0
         } else if node_now >= n.election_deadline_ns {
             1000
@@ -441,8 +441,8 @@ pub fn SimCluster.step(mut sim: SimCluster) {
                 let skew = sim.clock_skews_ns[pkt.to]
                 std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e => e.active_node_skew_ns = skew }
                 sim.nodes[pkt.to].handle_raw_rpc(pkt.from, pkt.payload) catch {
-                    bloodraft.core.StorageError.IoFailed | bloodraft.core.StorageError.CorruptWal => ()
-                    bloodraft.core.CodecError.Truncated | bloodraft.core.CodecError.InvalidTag | bloodraft.core.CodecError.InvalidUtf8 | bloodraft.core.CodecError.TrailingBytes | bloodraft.core.CodecError.ChecksumMismatch => ()
+                    clot.core.StorageError.IoFailed | clot.core.StorageError.CorruptWal => ()
+                    clot.core.CodecError.Truncated | clot.core.CodecError.InvalidTag | clot.core.CodecError.InvalidUtf8 | clot.core.CodecError.TrailingBytes | clot.core.CodecError.ChecksumMismatch => ()
                 }
             }
         }
@@ -452,7 +452,7 @@ pub fn SimCluster.step(mut sim: SimCluster) {
                 let skew = sim.clock_skews_ns[i]
                 std.hot.with_box_mut<SimEnv, ()>(env_box) { mut e => e.active_node_skew_ns = skew }
                 sim.nodes[i].tick() catch {
-                    bloodraft.core.StorageError.IoFailed | bloodraft.core.StorageError.CorruptWal => ()
+                    clot.core.StorageError.IoFailed | clot.core.StorageError.CorruptWal => ()
                 }
             }
         }
@@ -499,11 +499,11 @@ pub fn SimCluster.state_digest(sim: SimCluster) -> u64 {
     let h = sim.trace.trace_hash
     for i in 0..sim.nodes.len() {
         let n = sim.nodes[i]
-        h = bloodraft.core.fnv1a_64_u64(h, n.current_term)
-        h = bloodraft.core.fnv1a_64_u64(h, n.commit_index)
-        h = bloodraft.core.fnv1a_64_u64(h, n.last_applied)
-        h = bloodraft.core.fnv1a_64_u64(h, n.snapshot_index)
-        h = bloodraft.core.fnv1a_64_u64(h, n.kv.state_hash())
+        h = clot.core.fnv1a_64_u64(h, n.current_term)
+        h = clot.core.fnv1a_64_u64(h, n.commit_index)
+        h = clot.core.fnv1a_64_u64(h, n.last_applied)
+        h = clot.core.fnv1a_64_u64(h, n.snapshot_index)
+        h = clot.core.fnv1a_64_u64(h, n.kv.state_hash())
     }
     h
 }
