@@ -1,0 +1,351 @@
+namespace bloodraft.ui.app
+
+/// Interactive messages for the native GPU-accelerated 5-node Raft visualizer.
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick
+    TogglePlay
+    StepOnce
+    SendWrite
+    HealAll
+    ToggleChaos
+    ToggleNode(u64)
+    TogglePartition(u64, u64)
+    BumpLoss(i64)
+    BumpSpeed(u64)
+    NextSeed
+}
+
+/// Application state owning a live deterministic `SimCluster`.
+pub struct AppState {
+    pub sim: bloodraft.sim.SimCluster
+    pub seed: u64
+    pub playing: bool
+    pub ticks_per_frame: u64
+    pub drop_pct: u64
+    pub chaos_on: bool
+    pub write_seq: u64
+    pub invariants_ok: bool
+    pub frame: bloodraft.sim.TraceFrame
+}
+
+priv fn make_sim(seed: u64) -> bloodraft.sim.SimCluster {
+    let cfg = bloodraft.sim.SimConfig {
+        seed,
+        cluster_size: 5,
+        tick_ns: 10_000_000,
+        raft: bloodraft.core.RaftConfig { snapshot_threshold: 24 },
+        net: bloodraft.sim.NetConfig {
+            min_latency_ns: 40_000_000,
+            max_latency_ns: 90_000_000,
+            drop_pct: 0,
+            dup_pct: 0,
+            reorder_pct: 0,
+        },
+        faults: bloodraft.sim.FaultConfig { enabled: false },
+        record_frames: false,
+    }
+    bloodraft.sim.SimCluster.new(cfg)
+}
+
+priv fn AppState.new(seed: u64) -> AppState {
+    let sim = make_sim(seed)
+    let frame = sim.snapshot_frame()
+    AppState {
+        sim,
+        seed,
+        playing: true,
+        ticks_per_frame: 1,
+        drop_pct: 0,
+        chaos_on: false,
+        write_seq: 1,
+        invariants_ok: true,
+        frame,
+    }
+}
+
+/// Pentagon vertex coordinates for the 5 Raft nodes on the 560x420 GPU canvas.
+priv fn pentagon_pt(idx: u64) -> ui.canvas.Pt {
+    match idx {
+        0 => ui.canvas.Pt { x: 280.0, y: 78.0 }
+        1 => ui.canvas.Pt { x: 432.0, y: 188.0 }
+        2 => ui.canvas.Pt { x: 374.0, y: 342.0 }
+        3 => ui.canvas.Pt { x: 186.0, y: 342.0 }
+        _ => ui.canvas.Pt { x: 128.0, y: 188.0 }
+    }
+}
+
+priv fn role_color(alive: bool, role: bloodraft.core.Role) -> ui.Color {
+    if !alive { return ui.Color.from_rgb(0xF43F5E, 0.85) }
+    match role {
+        .Leader => ui.Color.from_rgb(0xF5B942, 1.0)
+        .Candidate => ui.Color.from_rgb(0xA78BFA, 1.0)
+        .Follower => ui.Color.from_rgb(0x38BDF8, 1.0)
+    }
+}
+
+priv fn packet_color(kind_tag: u8, dropped: bool) -> ui.Color {
+    if dropped { return ui.Color.from_rgb(0xF43F5E, 1.0) }
+    match kind_tag {
+        0 => ui.Color.from_rgb(0xA78BFA, 1.0)
+        1 => ui.Color.from_rgb(0xC084FC, 1.0)
+        2 => ui.Color.from_rgb(0x38BDF8, 1.0)
+        3 => ui.Color.from_rgb(0x22C55E, 1.0)
+        4 | 6 => ui.Color.from_rgb(0xF59E0B, 1.0)
+        _ => ui.Color.from_rgb(0x64748B, 0.85)
+    }
+}
+
+priv fn draw_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let p0 = ui.canvas.Pt { x, y }
+    let p1 = ui.canvas.Pt { x: x + w, y }
+    let p2 = ui.canvas.Pt { x: x + w, y: y + h }
+    let p3 = ui.canvas.Pt { x, y: y + h }
+    c.tri_solid(p0, p1, p2, ink, 0u32)
+    c.tri_solid(p0, p2, p3, ink, 0u32)
+}
+
+priv fn paint_cluster(frame: bloodraft.sim.TraceFrame, mut c: ui.canvas.Ctx) {
+    let n = frame.nodes.len()
+    if n == 0 { return }
+
+    // 1. Links (solid when connected, dashed crimson when partitioned)
+    let link_up = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(0x2A354A, 1.0) }
+    let link_cut = ui.canvas.StrokeStyle {
+        width: 2.5,
+        ink: ui.Color.from_rgb(0xEF4444, 0.9),
+        dash_period: 12.0,
+        dash_duty: 0.5,
+    }
+    for a in 0..n {
+        for b in (a + 1)..n {
+            let ab = frame.links[a * n + b]
+            let ba = frame.links[b * n + a]
+            c.line(pentagon_pt(a), pentagon_pt(b), if ab && ba { link_up } else { link_cut })
+        }
+    }
+
+    // 2. Smoothly interpolated in-flight packets
+    for i in 0..frame.packets.len() {
+        let p = frame.packets[i]
+        let pa = pentagon_pt(p.from)
+        let pb = pentagon_pt(p.to)
+        let t: f32 = p.progress_permille.to_f32() / 1000.0
+        let pos = ui.canvas.Pt {
+            x: pa.x + (pb.x - pa.x) * t,
+            y: pa.y + (pb.y - pa.y) * t,
+        }
+        let pstyle = ui.canvas.StrokeStyle {
+            width: if p.dropped { 7.0 } else { 5.5 },
+            ink: packet_color(p.kind_tag, p.dropped),
+        }
+        c.arc(pos, 2.5, 0.0, 6.28318, pstyle)
+    }
+
+    // 3. 5 Nodes in a Pentagon + radial election timer arc + live log strip
+    for i in 0..n {
+        let nd = frame.nodes[i]
+        let center = pentagon_pt(i)
+        let col = role_color(nd.alive, nd.role)
+
+        c.ring(center, 28.0, 0.0, 6.28318, 1.0, ui.canvas.StrokeStyle { width: 4.0, ink: col })
+
+        if nd.alive && nd.role != bloodraft.core.Role.Leader && nd.election_progress_permille > 0 {
+            let frac: f32 = nd.election_progress_permille.to_f32() / 1000.0
+            c.ring(
+                center,
+                35.0,
+                -1.5708,
+                -1.5708 + 6.28318 * frac,
+                1.0,
+                ui.canvas.StrokeStyle { width: 2.5, ink: col },
+            )
+        }
+
+        let count = std.num.min(nd.recent_log_terms.len(), 8)
+        let start_x = center.x - (count.to_f32() * 11.0) / 2.0
+        let base_y = center.y + 40.0
+        for j in 0..count {
+            let idx = nd.recent_log_base + j
+            let committed = idx <= nd.commit_index
+            let bx = start_x + j.to_f32() * 11.0
+            let ink = if committed {
+                ui.Color.from_rgb(0x22C55E, 1.0)
+            } else {
+                ui.Color.from_rgb(0x64748B, 0.65)
+            }
+            draw_rect(mut c, bx, base_y, 8.0, 8.0, ink)
+        }
+    }
+}
+
+priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let pill_bg = if s.invariants_ok {
+        ui.Color.from_rgb(0x14532D, 1.0)
+    } else {
+        ui.Color.from_rgb(0x7F1D1D, 1.0)
+    }
+    let pill_style = v.style(ui.Style {
+        bg: .Some(pill_bg),
+        pad: ui.Insets.xy(10.0, 4.0),
+        radius: 6.0,
+    })
+    let card_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x131822, 1.0)),
+        pad: ui.Insets.all(10.0),
+        radius: 8.0,
+    })
+
+    v.col("root", ui.Box { gap: 10.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        // Header bar
+        v.row("hdr", ui.Box { gap: 12.0 }) { mut v =>
+            v.label("BloodRaft — Native GPU 5-Node Raft Visualizer")
+            let status_txt = if s.invariants_ok { "ALL INVARIANTS HOLDING" } else { "INVARIANT VIOLATION" }
+            v.row("pill", ui.Box { style: pill_style }) { mut v =>
+                v.label(status_txt)
+            }
+        }
+
+        // Main stage + control sidebar
+        v.row("body", ui.Box { gap: 14.0 }) { mut v =>
+            v.col("stage", ui.Box { gap: 8.0, style: card_style }) { mut v =>
+                let frame_copy = s.frame.clone()
+                v.canvas("pentagon", ui.Size { w: 560.0, h: 420.0 }) { mut c, _t =>
+                    paint_cluster(frame_copy, mut c)
+                }
+                let ms = s.frame.now_ns / 1_000_000
+                v.label(
+                    "Seed: ${s.seed} | Tick: ${s.frame.tick} (${ms} ms) | Commits: ${s.frame.total_commits} | Loss: ${s.drop_pct}% | Speed: ${s.ticks_per_frame}x",
+                )
+            }
+
+            v.col("controls", ui.Box { gap: 8.0, style: card_style }) { mut v =>
+                v.label("Simulation & Chaos Controls")
+                v.row("play_row", ui.Box { gap: 6.0 }) { mut v =>
+                    v.button("btn_play", if s.playing { "Pause" } else { "Resume" }, Msg.TogglePlay)
+                    v.button("btn_step", "Step 1", Msg.StepOnce)
+                }
+                v.row("act_row", ui.Box { gap: 6.0 }) { mut v =>
+                    v.button("btn_write", "Send Write", Msg.SendWrite)
+                    v.button("btn_heal", "Heal All", Msg.HealAll)
+                }
+                v.row("chaos_row", ui.Box { gap: 6.0 }) { mut v =>
+                    v.button("btn_chaos", if s.chaos_on { "Chaos: ON" } else { "Chaos: OFF" }, Msg.ToggleChaos)
+                    v.button("btn_seed", "Next Seed", Msg.NextSeed)
+                }
+                v.row("loss_row", ui.Box { gap: 6.0 }) { mut v =>
+                    v.button("loss_dn", "Loss -5%", Msg.BumpLoss(-5))
+                    v.button("loss_up", "Loss +5%", Msg.BumpLoss(5))
+                    v.button("spd_up", "Speed +1x", Msg.BumpSpeed(1))
+                }
+
+                v.label("Click Node: Crash / Restart")
+                v.row("nodes_row", ui.Box { gap: 4.0 }) { mut v =>
+                    for i in 0..5 {
+                        v.button("n_$i", "N$i", Msg.ToggleNode(i))
+                    }
+                }
+
+                v.label("Partition Links (Cut / Heal)")
+                v.row("links_row", ui.Box { gap: 4.0 }) { mut v =>
+                    v.button("l_01", "0-1", Msg.TogglePartition(0, 1))
+                    v.button("l_12", "1-2", Msg.TogglePartition(1, 2))
+                    v.button("l_23", "2-3", Msg.TogglePartition(2, 3))
+                    v.button("l_34", "3-4", Msg.TogglePartition(3, 4))
+                    v.button("l_40", "4-0", Msg.TogglePartition(4, 0))
+                }
+            }
+        }
+    }
+}
+
+priv fn update_app(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick => {
+            if s.playing {
+                s.sim.run_ticks(s.ticks_per_frame)
+                s.invariants_ok = bloodraft.verify.check_all_safety(s.sim) is .None
+                s.frame = s.sim.snapshot_frame()
+            }
+            cmds.after(std.time.millis(32), Msg.Tick)
+        }
+        .TogglePlay => {
+            s.playing = !s.playing
+            if s.playing {
+                cmds.after(std.time.millis(32), Msg.Tick)
+            }
+        }
+        .StepOnce => {
+            s.playing = false
+            s.sim.run_ticks(1)
+            s.invariants_ok = bloodraft.verify.check_all_safety(s.sim) is .None
+            s.frame = s.sim.snapshot_frame()
+        }
+        .SendWrite => {
+            let cmd = bloodraft.core.Command.Put {
+                key: "k${s.write_seq % 5}",
+                value: "v${s.write_seq}",
+                client_id: 1,
+                seq_no: s.write_seq,
+            }
+            let _ = s.sim.submit(move cmd)
+            s.write_seq += 1
+            s.frame = s.sim.snapshot_frame()
+        }
+        .HealAll => {
+            s.sim.heal_all()
+            for i in 0..s.sim.nodes.len() {
+                if !s.sim.alive[i] {
+                    s.sim.restart_node(i)
+                }
+            }
+            s.frame = s.sim.snapshot_frame()
+        }
+        .ToggleChaos => {
+            s.chaos_on = !s.chaos_on
+            if s.chaos_on {
+                s.sim.config.faults = bloodraft.sim.FaultConfig.chaos()
+            } else {
+                s.sim.config.faults.enabled = false
+            }
+        }
+        .ToggleNode(nid) => {
+            s.sim.toggle_node_alive(nid)
+            s.frame = s.sim.snapshot_frame()
+        }
+        .TogglePartition(a, b) => {
+            s.sim.toggle_link(a, b)
+            s.frame = s.sim.snapshot_frame()
+        }
+        .BumpLoss(delta) => {
+            let cur: i64 = s.drop_pct.to_i64() + delta
+            let clamped: u64 = if cur < 0 { 0 } else if cur > 60 { 60 } else { cur.to_u64() }
+            s.drop_pct = clamped
+            s.sim.set_drop_pct(clamped)
+        }
+        .BumpSpeed(delta) => {
+            s.ticks_per_frame = if s.ticks_per_frame + delta > 10 { 1 } else { s.ticks_per_frame + delta }
+        }
+        .NextSeed => {
+            s.seed += 1
+            let next_sim = make_sim(s.seed)
+            let old_sim = std.mem.replace(mut s.sim, move next_sim)
+            bloodraft.sim.SimCluster.close(move old_sim)
+            s.write_seq = 1
+            s.invariants_ok = true
+            s.sim.set_drop_pct(s.drop_pct)
+            if s.chaos_on {
+                s.sim.config.faults = bloodraft.sim.FaultConfig.chaos()
+            }
+            s.frame = s.sim.snapshot_frame()
+        }
+    }
+}
+
+/// Launch the native GPU-accelerated 5-node animated Raft visualizer.
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let initial = AppState.new(42)
+        ui.app.run("BloodRaft — 5-Node Visualizer", 920.0, 540.0, move initial, draw_app, update_app)
+    }
+}
