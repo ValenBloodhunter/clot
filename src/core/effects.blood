@@ -1,0 +1,83 @@
+namespace bloodraft.core
+
+/// Monotonic integer-nanosecond clock effect.
+pub service Clock {
+    fn now_ns() -> u64
+}
+
+/// Unreliable asynchronous message-passing network effect.
+/// Carries binary-framed RPC payloads (zero JSON on wire).
+pub service Network {
+    fn send(from: u64, to: u64, payload: Vec<u8>)
+}
+
+/// Crash-safe append-only WAL storage effect.
+pub service Storage {
+    fn append_wal(node_id: u64, record: Vec<u8>) fails { StorageError }
+    fn sync_wal(node_id: u64) fails { StorageError }
+    fn read_wal(node_id: u64) -> Vec<u8> fails { StorageError }
+    fn replace_wal(node_id: u64, data: Vec<u8>) fails { StorageError }
+}
+
+/// Deterministic random number generator effect for election timeouts and fault injection.
+pub service Rng {
+    fn next_u64() -> u64
+}
+
+/// Draw a uniform integer in `[lo, hi_excl)` using the `Rng` effect.
+pub fn rng_range(lo: u64, hi_excl: u64) -> u64 needs { Rng } {
+    if hi_excl <= lo { return lo }
+    let span = hi_excl - lo
+    lo + (Rng.next_u64() % span)
+}
+
+/// Pure integer SplitMix64 PRNG for single-seed deterministic simulation.
+@derive(Copy, Eq, Show)
+pub struct SplitMix64 {
+    pub state: u64
+}
+
+pub fn SplitMix64.new(seed: u64) -> SplitMix64 {
+    SplitMix64 { state: seed }
+}
+
+@overflow(wrap)
+pub fn SplitMix64.next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state = rng.state + 0x9E3779B97F4A7C15
+    let z0 = rng.state
+    let z1 = (z0 ^ (z0 >> 30)) * 0xBF58476D1CE4E5B9
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EB
+    z2 ^ (z2 >> 31)
+}
+
+pub fn SplitMix64.range(mut rng: SplitMix64, lo: u64, hi_excl: u64) -> u64 {
+    if hi_excl <= lo { return lo }
+    lo + (rng.next_u64() % (hi_excl - lo))
+}
+
+pub fn SplitMix64.chance_pct(mut rng: SplitMix64, pct: u64) -> bool {
+    if pct == 0 { return false }
+    if pct >= 100 { return true }
+    (rng.next_u64() % 100) < pct
+}
+
+// --- Lightweight stateless layers for isolated unit tests ---
+
+pub layer Clock.Zero: Clock {
+    fn now_ns() -> u64 { 0 }
+}
+
+pub layer Rng.Fixed: Rng {
+    fn next_u64() -> u64 { 0x5A5A5A5A5A5A5A5A }
+}
+
+pub layer Network.Drop: Network {
+    fn send(_from: u64, _to: u64, _payload: Vec<u8>) {}
+}
+
+pub layer Storage.Null: Storage {
+    fn append_wal(_node_id: u64, _record: Vec<u8>) fails { StorageError } {}
+    fn sync_wal(_node_id: u64) fails { StorageError } {}
+    fn read_wal(_node_id: u64) -> Vec<u8> fails { StorageError } { [] }
+    fn replace_wal(_node_id: u64, _data: Vec<u8>) fails { StorageError } {}
+}

@@ -1,0 +1,143 @@
+namespace bloodraft.core
+
+/// Current consensus role of a Raft node.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Follower
+    Candidate
+    Leader
+}
+
+/// Deterministic command replicated through the Raft log into the KV state machine.
+@derive(Eq, Show)
+pub enum Command {
+    Noop
+    Put { key: str, value: str, client_id: u64, seq_no: u64 }
+    Get { key: str, client_id: u64, seq_no: u64 }
+    Delete { key: str, client_id: u64, seq_no: u64 }
+    Cas { key: str, expected: Option<str>, new_value: str, client_id: u64, seq_no: u64 }
+}
+
+/// Result returned when applying a `Command` to the KV state machine.
+@derive(Eq, Show)
+pub enum CommandResult {
+    Ok
+    Value(Option<str>)
+    CasResult { swapped: bool, current: Option<str> }
+}
+
+/// Single entry in the replicated Raft log (1-based `index`, monotonic `term`).
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub index: u64
+    pub term: u64
+    pub command: Command
+}
+
+/// Compacted state machine snapshot at `(last_included_index, last_included_term)`.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub last_included_index: u64
+    pub last_included_term: u64
+    pub data: Vec<u8>
+}
+
+/// Raft RPC wire messages (binary-framed via `codec.blood`).
+@derive(Eq, Show)
+pub enum RpcMessage {
+    RequestVote {
+        term: u64
+        candidate_id: u64
+        last_log_index: u64
+        last_log_term: u64
+    }
+    RequestVoteReply {
+        term: u64
+        vote_granted: bool
+    }
+    AppendEntries {
+        term: u64
+        leader_id: u64
+        prev_log_index: u64
+        prev_log_term: u64
+        entries: Vec<LogEntry>
+        leader_commit: u64
+    }
+    AppendEntriesReply {
+        term: u64
+        success: bool
+        match_index: u64
+        conflict_index: u64
+        conflict_term: u64
+    }
+    InstallSnapshot {
+        term: u64
+        leader_id: u64
+        last_included_index: u64
+        last_included_term: u64
+        data: Vec<u8>
+    }
+    InstallSnapshotReply {
+        term: u64
+        success: bool
+        match_index: u64
+    }
+}
+
+/// Directed network envelope carrying a Raft RPC.
+@derive(Eq, Show)
+pub struct Envelope {
+    pub from: u64
+    pub to: u64
+    pub msg: RpcMessage
+}
+
+/// Durable Raft state recovered from the binary WAL on startup or crash-reboot.
+@derive(Eq, Show)
+pub struct PersistedState {
+    pub current_term: u64 = 0
+    pub voted_for: Option<u64> = .None
+    pub snapshot: Option<Snapshot> = .None
+    pub log: Vec<LogEntry> = []
+}
+
+/// Errors raised while decoding binary wire frames or snapshots.
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    Truncated
+    InvalidTag
+    InvalidUtf8
+    TrailingBytes
+    ChecksumMismatch
+}
+
+/// Errors raised by the `Storage` effect.
+@derive(Copy, Eq, Show)
+pub enum StorageError {
+    IoFailed
+    CorruptWal
+}
+
+/// Return the term carried by any `RpcMessage`.
+pub fn RpcMessage.term(m: RpcMessage) -> u64 {
+    match m {
+        .RequestVote { term, .. } => term
+        .RequestVoteReply { term, .. } => term
+        .AppendEntries { term, .. } => term
+        .AppendEntriesReply { term, .. } => term
+        .InstallSnapshot { term, .. } => term
+        .InstallSnapshotReply { term, .. } => term
+    }
+}
+
+/// Return a compact numeric kind tag for tracing/UI (0..5).
+pub fn RpcMessage.kind_tag(m: RpcMessage) -> u8 {
+    match m {
+        .RequestVote { .. } => 0
+        .RequestVoteReply { .. } => 1
+        .AppendEntries { entries, .. } => if entries.len() == 0 { 5 } else { 2 }
+        .AppendEntriesReply { .. } => 3
+        .InstallSnapshot { .. } => 4
+        .InstallSnapshotReply { .. } => 6
+    }
+}

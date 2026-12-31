@@ -1,0 +1,194 @@
+namespace bloodraft.core
+
+/// Deterministic replicated KV state machine with client request deduplication.
+pub struct KvStore {
+    pub data: Map<str, str>
+    pub last_seq: Map<u64, u64>
+    pub last_res: Map<u64, CommandResult>
+}
+
+pub fn KvStore.new() -> KvStore {
+    KvStore {
+        data: Map.new(),
+        last_seq: Map.new(),
+        last_res: Map.new(),
+    }
+}
+
+/// Read-only inspection helper (does not mutate dedup tables).
+pub fn KvStore.get_raw(kv: KvStore, key: str) -> Option<str> {
+    kv.data.lookup(key)
+}
+
+pub fn KvStore.len(kv: KvStore) -> u64 {
+    kv.data.len()
+}
+
+/// Apply a committed Raft `Command` deterministically, deduplicating retries by `(client_id, seq_no)`.
+pub fn KvStore.apply(mut kv: KvStore, cmd: Command) -> CommandResult {
+    match cmd {
+        .Noop => CommandResult.Ok
+        .Get { key, client_id, seq_no } => {
+            if client_id > 0 && kv.last_seq.lookup(client_id) is .Some(prev) && seq_no <= prev {
+                if kv.last_res.lookup(client_id) is .Some(cached) {
+                    return cached
+                }
+            }
+            let res = CommandResult.Value(kv.data.lookup(key))
+            if client_id > 0 {
+                kv.last_seq.insert(client_id, seq_no)
+                kv.last_res.insert(client_id, res.clone())
+            }
+            res
+        }
+        .Put { key, value, client_id, seq_no } => {
+            if client_id > 0 && kv.last_seq.lookup(client_id) is .Some(prev) && seq_no <= prev {
+                if kv.last_res.lookup(client_id) is .Some(cached) {
+                    return cached
+                }
+            }
+            kv.data.insert(key.clone(), value.clone())
+            let res = CommandResult.Ok
+            if client_id > 0 {
+                kv.last_seq.insert(client_id, seq_no)
+                kv.last_res.insert(client_id, res.clone())
+            }
+            res
+        }
+        .Delete { key, client_id, seq_no } => {
+            if client_id > 0 && kv.last_seq.lookup(client_id) is .Some(prev) && seq_no <= prev {
+                if kv.last_res.lookup(client_id) is .Some(cached) {
+                    return cached
+                }
+            }
+            let _ = kv.data.remove(key)
+            let res = CommandResult.Ok
+            if client_id > 0 {
+                kv.last_seq.insert(client_id, seq_no)
+                kv.last_res.insert(client_id, res.clone())
+            }
+            res
+        }
+        .Cas { key, expected, new_value, client_id, seq_no } => {
+            if client_id > 0 && kv.last_seq.lookup(client_id) is .Some(prev) && seq_no <= prev {
+                if kv.last_res.lookup(client_id) is .Some(cached) {
+                    return cached
+                }
+            }
+            let current = kv.data.lookup(key)
+            let matches = current == expected
+            let res = if matches {
+                kv.data.insert(key.clone(), new_value.clone())
+                CommandResult.CasResult { swapped: true, current: .Some(new_value.clone()) }
+            } else {
+                CommandResult.CasResult { swapped: false, current }
+            }
+            if client_id > 0 {
+                kv.last_seq.insert(client_id, seq_no)
+                kv.last_res.insert(client_id, res.clone())
+            }
+            res
+        }
+    }
+}
+
+priv fn encode_result_into(mut out: std.bytes.Bytes, res: CommandResult) {
+    match res {
+        .Ok => out.push_byte(0)
+        .Value(v) => {
+            out.push_byte(1)
+            if v is .Some(s) {
+                out.push_byte(1)
+                push_str_lp(mut out, s)
+            } else {
+                out.push_byte(0)
+            }
+        }
+        .CasResult { swapped, current } => {
+            out.push_byte(2)
+            out.push_byte(if swapped { 1 } else { 0 })
+            if current is .Some(s) {
+                out.push_byte(1)
+                push_str_lp(mut out, s)
+            } else {
+                out.push_byte(0)
+            }
+        }
+    }
+}
+
+priv fn decode_result(mut r: Reader, data: [u8]) -> CommandResult fails { CodecError } {
+    let tag = r.read_u8(data)?
+    match tag {
+        0 => CommandResult.Ok
+        1 => {
+            let has = r.read_bool(data)?
+            let v: Option<str> = if has { .Some(r.read_str(data)?) } else { .None }
+            CommandResult.Value(v)
+        }
+        2 => {
+            let swapped = r.read_bool(data)?
+            let has = r.read_bool(data)?
+            let current: Option<str> = if has { .Some(r.read_str(data)?) } else { .None }
+            CommandResult.CasResult { swapped, current }
+        }
+        _ => fail CodecError.InvalidTag
+    }
+}
+
+/// Deterministic sorted-key binary encoding of the KV state machine for snapshots.
+pub fn KvStore.encode_snapshot(kv: KvStore) -> Vec<u8> {
+    let keys: Vec<str> = kv.data.keys_view().to_vec()
+    keys.sort()
+
+    let clients: Vec<u64> = kv.last_seq.keys_view().to_vec()
+    clients.sort()
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_u32_le(keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if kv.data.lookup(k) is .Some(v) {
+            push_str_lp(mut out, k)
+            push_str_lp(mut out, v)
+        }
+    }
+    out.push_u32_le(clients.len().to_u32())
+    for i in 0..clients.len() {
+        let cid = clients[i]
+        let seq = kv.last_seq.lookup(cid) ?? 0
+        let res = kv.last_res.lookup(cid) ?? CommandResult.Ok
+        out.push_u64_le(cid)
+        out.push_u64_le(seq)
+        encode_result_into(mut out, res)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Restore a `KvStore` from a binary snapshot image.
+pub fn KvStore.decode_snapshot(raw: [u8]) -> KvStore fails { CodecError } {
+    let r = Reader {}
+    let kv = KvStore.new()
+    let kv_count: u64 = r.read_u32_le(raw)?.to_u64()
+    for _i in 0..kv_count {
+        let k = r.read_str(raw)?
+        let v = r.read_str(raw)?
+        kv.data.insert(k, v)
+    }
+    let client_count: u64 = r.read_u32_le(raw)?.to_u64()
+    for _i in 0..client_count {
+        let cid = r.read_u64_le(raw)?
+        let seq = r.read_u64_le(raw)?
+        let res = decode_result(mut r, raw)?
+        kv.last_seq.insert(cid, seq)
+        kv.last_res.insert(cid, res)
+    }
+    if r.remaining(raw) != 0 { fail CodecError.TrailingBytes }
+    kv
+}
+
+/// Deterministic 64-bit hash of the KV state machine (sorted keys + values).
+pub fn KvStore.state_hash(kv: KvStore) -> u64 {
+    let snap = kv.encode_snapshot()
+    fnv1a_64(snap)
+}

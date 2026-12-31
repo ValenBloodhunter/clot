@@ -1,0 +1,178 @@
+namespace bloodraft.core
+
+test "core: crc32 standard check vector" {
+    // IEEE 802.3 CRC32("123456789") == 0xCBF43926
+    assert crc32("123456789") == 0xCBF43926
+}
+
+test "core: rpc binary codec round-trip for all variants" {
+    let rv = RpcMessage.RequestVote {
+        term: 7,
+        candidate_id: 2,
+        last_log_index: 42,
+        last_log_term: 6,
+    }
+    assert decode_rpc(encode_rpc(rv))? == rv
+
+    let rvr = RpcMessage.RequestVoteReply { term: 7, vote_granted: true }
+    assert decode_rpc(encode_rpc(rvr))? == rvr
+
+    let entries: Vec<LogEntry> = [
+        LogEntry {
+            index: 1,
+            term: 3,
+            command: Command.Put { key: "alpha", value: "100", client_id: 11, seq_no: 1 },
+        },
+        LogEntry {
+            index: 2,
+            term: 3,
+            command: Command.Cas {
+                key: "alpha",
+                expected: .Some("100"),
+                new_value: "200",
+                client_id: 11,
+                seq_no: 2,
+            },
+        },
+        LogEntry {
+            index: 3,
+            term: 4,
+            command: Command.Delete { key: "alpha", client_id: 12, seq_no: 1 },
+        },
+    ]
+    let ae = RpcMessage.AppendEntries {
+        term: 4,
+        leader_id: 0,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries,
+        leader_commit: 2,
+    }
+    assert decode_rpc(encode_rpc(ae))? == ae
+
+    let aer = RpcMessage.AppendEntriesReply {
+        term: 4,
+        success: false,
+        match_index: 0,
+        conflict_index: 1,
+        conflict_term: 2,
+    }
+    assert decode_rpc(encode_rpc(aer))? == aer
+
+    let snap_bytes: Vec<u8> = [1, 2, 3, 4, 5]
+    let is_req = RpcMessage.InstallSnapshot {
+        term: 9,
+        leader_id: 1,
+        last_included_index: 50,
+        last_included_term: 8,
+        data: snap_bytes,
+    }
+    assert decode_rpc(encode_rpc(is_req))? == is_req
+
+    let is_rep = RpcMessage.InstallSnapshotReply {
+        term: 9,
+        success: true,
+        match_index: 50,
+    }
+    assert decode_rpc(encode_rpc(is_rep))? == is_rep
+}
+
+test "core: wal crash recovery discards truncated tail and detects crc corruption" {
+    let wal = std.bytes.Bytes.new()
+    wal.push_bytes(encode_wal_record(WalRecord.Meta { current_term: 5, voted_for: .Some(2) }))
+    let e1 = LogEntry {
+        index: 1,
+        term: 5,
+        command: Command.Put { key: "k1", value: "v1", client_id: 1, seq_no: 1 },
+    }
+    let e2 = LogEntry {
+        index: 2,
+        term: 5,
+        command: Command.Put { key: "k2", value: "v2", client_id: 1, seq_no: 2 },
+    }
+    wal.push_bytes(encode_wal_record(WalRecord.AppendEntry(e1.clone())))
+    let synced_len = wal.len()
+    let rec2 = encode_wal_record(WalRecord.AppendEntry(e2))
+    wal.push_bytes(rec2)
+
+    // 1. Clean recovery recovers all 3 records
+    let clean = recover_wal(wal)
+    assert !clean.truncated_tail
+    assert clean.records_recovered == 3
+    assert clean.state.current_term == 5
+    assert clean.state.voted_for == .Some(2)
+    assert clean.state.log.len() == 2
+
+    // 2. Simulated mid-write power cut truncating the 3rd record in half
+    let partial_vec = std.bytes.Bytes.into_vec(move wal)
+    let cut_len = synced_len + 7
+    let partial = partial_vec.slice(0, cut_len)
+    let rec_trunc = recover_wal(partial)
+    assert rec_trunc.truncated_tail
+    assert rec_trunc.records_recovered == 2
+    assert rec_trunc.valid_bytes == synced_len
+    assert rec_trunc.state.log.len() == 1
+    assert rec_trunc.state.log[0] == e1
+
+    // 3. Bit-flip corruption in 3rd record payload fails CRC32 and preserves first 2 records
+    let corrupted = partial_vec.clone()
+    let flip_idx = synced_len + WAL_HEADER_BYTES + 1
+    corrupted[flip_idx] = corrupted[flip_idx] ^ 0xFF
+    let rec_crc = recover_wal(corrupted)
+    assert rec_crc.truncated_tail
+    assert rec_crc.records_recovered == 2
+    assert rec_crc.valid_bytes == synced_len
+    assert rec_crc.state.log.len() == 1
+}
+
+test "core: kv state machine operations, cas, deduplication, and snapshot round-trip" {
+    let kv = KvStore.new()
+    assert kv.apply(Command.Put { key: "x", value: "10", client_id: 7, seq_no: 1 }) == CommandResult.Ok
+    assert kv.apply(Command.Get { key: "x", client_id: 7, seq_no: 2 }) == CommandResult.Value(.Some("10"))
+
+    // CAS succeeds when expected matches
+    let cas1 = kv.apply(Command.Cas {
+        key: "x",
+        expected: .Some("10"),
+        new_value: "20",
+        client_id: 7,
+        seq_no: 3,
+    })
+    assert cas1 == CommandResult.CasResult { swapped: true, current: .Some("20") }
+
+    // Duplicate retry of seq_no 3 returns cached swapped=true without re-evaluating
+    let cas1_dup = kv.apply(Command.Cas {
+        key: "x",
+        expected: .Some("10"),
+        new_value: "20",
+        client_id: 7,
+        seq_no: 3,
+    })
+    assert cas1_dup == CommandResult.CasResult { swapped: true, current: .Some("20") }
+
+    // Fresh CAS with wrong expected fails cleanly
+    let cas2 = kv.apply(Command.Cas {
+        key: "x",
+        expected: .Some("10"),
+        new_value: "30",
+        client_id: 7,
+        seq_no: 4,
+    })
+    assert cas2 == CommandResult.CasResult { swapped: false, current: .Some("20") }
+
+    // Snapshot round-trip preserves exact state hash
+    let snap = kv.encode_snapshot()
+    let restored = KvStore.decode_snapshot(snap)?
+    assert restored.state_hash() == kv.state_hash()
+    assert restored.get_raw("x") == .Some("20")
+}
+
+test "core: needs effects wire cleanly" {
+    provide { Clock.Zero, Rng.Fixed, Network.Drop, Storage.Null } {
+        assert Clock.now_ns() == 0
+        let v = rng_range(100, 200)
+        assert v >= 100 && v < 200
+        let raw = Storage.read_wal(0)?
+        assert raw.len() == 0
+    }
+}

@@ -1,0 +1,232 @@
+namespace bloodraft.core
+
+/// WAL record magic header ("BRAF" in little-endian).
+pub const WAL_MAGIC: u32 = 0x46415242
+
+/// Size of each WAL frame header: magic(4) + len(4) + crc32(4).
+pub const WAL_HEADER_BYTES: u64 = 12
+
+/// Logical records appended to the binary WAL.
+@derive(Eq, Show)
+pub enum WalRecord {
+    Meta { current_term: u64, voted_for: Option<u64> }
+    AppendEntry(LogEntry)
+    TruncateFrom(u64)
+    InstallSnapshot(Snapshot)
+}
+
+/// Outcome of crash-safe WAL recovery.
+@derive(Eq, Show)
+pub struct WalRecovery {
+    pub state: PersistedState
+    pub valid_bytes: u64
+    pub records_recovered: u64
+    pub truncated_tail: bool
+}
+
+/// Encode a single `WalRecord` into a length-prefixed, CRC32-protected binary frame.
+pub fn encode_wal_record(rec: WalRecord) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(64)
+    match rec {
+        .Meta { current_term, voted_for } => {
+            payload.push_byte(1)
+            payload.push_u64_le(current_term)
+            if voted_for is .Some(v) {
+                payload.push_byte(1)
+                payload.push_u64_le(v)
+            } else {
+                payload.push_byte(0)
+            }
+        }
+        .AppendEntry(entry) => {
+            payload.push_byte(2)
+            encode_entry_into(mut payload, entry)
+        }
+        .TruncateFrom(index) => {
+            payload.push_byte(3)
+            payload.push_u64_le(index)
+        }
+        .InstallSnapshot(snap) => {
+            payload.push_byte(4)
+            payload.push_u64_le(snap.last_included_index)
+            payload.push_u64_le(snap.last_included_term)
+            push_bytes_lp(mut payload, snap.data)
+        }
+    }
+    let payload_vec = std.bytes.Bytes.into_vec(move payload)
+    let checksum = crc32(payload_vec)
+
+    let frame = std.bytes.Bytes.with_capacity(WAL_HEADER_BYTES + payload_vec.len())
+    frame.push_u32_le(WAL_MAGIC)
+    frame.push_u32_le(payload_vec.len().to_u32())
+    frame.push_u32_le(checksum)
+    frame.push_bytes(payload_vec)
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+priv fn decode_wal_payload(payload: [u8]) -> WalRecord fails { CodecError } {
+    let r = Reader {}
+    let tag = r.read_u8(payload)?
+    let rec = match tag {
+        1 => {
+            let current_term = r.read_u64_le(payload)?
+            let has_vote = r.read_bool(payload)?
+            let voted_for: Option<u64> = if has_vote {
+                .Some(r.read_u64_le(payload)?)
+            } else {
+                .None
+            }
+            WalRecord.Meta { current_term, voted_for }
+        }
+        2 => {
+            let entry = decode_entry(mut r, payload)?
+            WalRecord.AppendEntry(entry)
+        }
+        3 => {
+            let index = r.read_u64_le(payload)?
+            WalRecord.TruncateFrom(index)
+        }
+        4 => {
+            let last_included_index = r.read_u64_le(payload)?
+            let last_included_term = r.read_u64_le(payload)?
+            let data = r.read_bytes(payload)?
+            WalRecord.InstallSnapshot(Snapshot {
+                last_included_index,
+                last_included_term,
+                data,
+            })
+        }
+        _ => fail CodecError.InvalidTag
+    }
+    if r.remaining(payload) != 0 { fail CodecError.TrailingBytes }
+    rec
+}
+
+priv fn apply_wal_record(mut state: PersistedState, move rec: WalRecord) {
+    match move rec {
+        .Meta { current_term, voted_for } => {
+            state.current_term = current_term
+            state.voted_for = voted_for
+        }
+        .AppendEntry(entry) => {
+            // Replace if overwriting at same index, else append.
+            let kept: Vec<LogEntry> = []
+            for i in 0..state.log.len() {
+                if state.log[i].index < entry.index {
+                    kept.push(state.log[i].clone())
+                }
+            }
+            kept.push(move entry)
+            state.log = kept
+        }
+        .TruncateFrom(index) => {
+            let kept: Vec<LogEntry> = []
+            for i in 0..state.log.len() {
+                if state.log[i].index < index {
+                    kept.push(state.log[i].clone())
+                }
+            }
+            state.log = kept
+        }
+        .InstallSnapshot(snap) => {
+            let cut = snap.last_included_index
+            let kept: Vec<LogEntry> = []
+            for i in 0..state.log.len() {
+                if state.log[i].index > cut {
+                    kept.push(state.log[i].clone())
+                }
+            }
+            state.snapshot = .Some(move snap)
+            state.log = kept
+        }
+    }
+}
+
+/// Crash-safe WAL recovery: replays all valid CRC32-verified frames from byte 0.
+/// Any truncated header/payload or checksum-mismatched tail record from a simulated
+/// power cut is safely discarded without losing any previously synced record.
+pub fn recover_wal(raw: [u8]) -> WalRecovery {
+    let state = PersistedState {}
+    let pos: u64 = 0
+    let records_recovered: u64 = 0
+    let truncated_tail: bool = false
+
+    while pos < raw.len() {
+        if raw.len() - pos < WAL_HEADER_BYTES {
+            truncated_tail = true
+            break
+        }
+        let hdr = Reader { pos }
+        let magic = hdr.read_u32_le(raw) catch {
+            CodecError.Truncated | CodecError.InvalidTag | CodecError.InvalidUtf8 | CodecError.TrailingBytes | CodecError.ChecksumMismatch => {
+                truncated_tail = true
+                break
+            }
+        }
+        let payload_len: u64 = (hdr.read_u32_le(raw) catch {
+            CodecError.Truncated | CodecError.InvalidTag | CodecError.InvalidUtf8 | CodecError.TrailingBytes | CodecError.ChecksumMismatch => {
+                truncated_tail = true
+                break
+            }
+        }).to_u64()
+        let expected_crc = hdr.read_u32_le(raw) catch {
+            CodecError.Truncated | CodecError.InvalidTag | CodecError.InvalidUtf8 | CodecError.TrailingBytes | CodecError.ChecksumMismatch => {
+                truncated_tail = true
+                break
+            }
+        }
+
+        if magic != WAL_MAGIC {
+            truncated_tail = true
+            break
+        }
+        let frame_end = pos + WAL_HEADER_BYTES + payload_len
+        if frame_end > raw.len() {
+            truncated_tail = true
+            break
+        }
+        let payload_slice = raw[pos + WAL_HEADER_BYTES..frame_end]
+        let actual_crc = crc32(payload_slice)
+        if actual_crc != expected_crc {
+            truncated_tail = true
+            break
+        }
+        let rec = try {
+            decode_wal_payload(payload_slice)?
+        } catch {
+            CodecError.Truncated | CodecError.InvalidTag | CodecError.InvalidUtf8 | CodecError.TrailingBytes | CodecError.ChecksumMismatch => {
+                truncated_tail = true
+                break
+            }
+        }
+        apply_wal_record(mut state, move rec)
+        pos = frame_end
+        records_recovered += 1
+    }
+
+    WalRecovery {
+        state,
+        valid_bytes: pos,
+        records_recovered,
+        truncated_tail,
+    }
+}
+
+/// Serialize a `PersistedState` into a minimal compacted WAL image.
+pub fn compact_wal(state: PersistedState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let meta = encode_wal_record(WalRecord.Meta {
+        current_term: state.current_term,
+        voted_for: state.voted_for,
+    })
+    out.push_bytes(meta)
+    if state.snapshot is .Some(snap) {
+        let srec = encode_wal_record(WalRecord.InstallSnapshot(snap.clone()))
+        out.push_bytes(srec)
+    }
+    for i in 0..state.log.len() {
+        let erec = encode_wal_record(WalRecord.AppendEntry(state.log[i].clone()))
+        out.push_bytes(erec)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
