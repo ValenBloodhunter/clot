@@ -21,7 +21,7 @@ verify:
 	$(BLOOD) test $(TEST_ENGINE) -k verify
 
 bench:
-	$(BLOOD) run bloodraft.main -- bench
+	$(BLOOD) run --release bloodraft.main -- bench
 
 ui:
 	$(BLOOD) run bloodraft.ui.app.main
