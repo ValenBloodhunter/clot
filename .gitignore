@@ -1,0 +1,31 @@
+# Build outputs & binaries
+/build/
+/dist/
+/target/
+/bloodraft
+*.wasm
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+
+# Blood compiler local stores & caches
+/.blood/
+/.blood-store/
+*.k2
+
+# Temporary WAL files & traces
+*.wal
+*.wal.tmp
+*.trace
+/tmp/
+
+# OS & editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

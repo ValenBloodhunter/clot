@@ -1,0 +1,30 @@
+namespace bloodraft
+
+/// Write a line to stdout, logging any I/O failure to stderr.
+priv fn write_stdout(msg: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(msg)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodraft: stdout error: $e")
+            1
+        }
+    }
+}
+
+/// CLI entry point for BloodRaft (`sim`, `verify`, `bench`, `replay <seed>`, `ui`).
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        return write_stdout("BloodRaft — Crash-Safe Raft Engine with Deterministic Simulation\nUsage: bloodraft <sim|verify|bench|replay <seed>|ui>\n")
+    }
+    let cmd = args[0]
+    match cmd {
+        "version" => write_stdout("bloodraft 0.1.0\n")
+        _ => {
+            std.sys.Stdio.eprintln("bloodraft: unknown command '$cmd'")
+            1
+        }
+    }
+}

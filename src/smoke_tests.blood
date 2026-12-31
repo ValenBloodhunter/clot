@@ -1,0 +1,7 @@
+namespace bloodraft
+
+test "smoke: toolchain works" {
+    let a: u64 = 40
+    let b: u64 = 2
+    assert a + b == 42
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "bloodraft"
+    version: "0.1.0"
+    entry: "bloodraft.main"
+}
