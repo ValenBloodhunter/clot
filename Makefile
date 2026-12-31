@@ -1,6 +1,9 @@
 BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
-HAS_CLANG := $(shell command -v clang 2>/dev/null)
-TEST_ENGINE := $(if $(HAS_CLANG),,--engine vm)
+BLOOD_CC ?= $(shell command -v clang 2>/dev/null || ls /usr/lib/llvm*/bin/clang 2>/dev/null | tail -n 1)
+BLOOD_WASM_LD ?= $(shell command -v wasm-ld 2>/dev/null || ls /usr/lib/llvm*/bin/wasm-ld 2>/dev/null | tail -n 1)
+export BLOOD_CC
+export BLOOD_WASM_LD
+TEST_ENGINE := $(if $(BLOOD_CC),,--engine vm)
 BUILD_DIR := build
 
 .PHONY: check test verify bench ui wasm clean lint

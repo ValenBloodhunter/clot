@@ -1,0 +1,846 @@
+namespace bloodraft.core
+
+/// Configuration parameters for a Raft node (all timings in integer nanoseconds).
+@derive(Copy, Eq, Show)
+pub struct RaftConfig {
+    pub heartbeat_interval_ns: u64 = 50_000_000
+    pub election_timeout_min_ns: u64 = 150_000_000
+    pub election_timeout_max_ns: u64 = 300_000_000
+    pub snapshot_threshold: u64 = 32
+    pub max_entries_per_append: u64 = 32
+    /// Deliberately disables Raft's current-term commit rule (Figure 8) when true.
+    /// Used exclusively to demonstrate counterexample detection & shrinking.
+    pub inject_commit_bug: bool = false
+}
+
+/// Record of a command applied to the state machine at a specific `(index, term)`.
+@derive(Eq, Show)
+pub struct AppliedEntry {
+    pub index: u64
+    pub term: u64
+    pub command: Command
+    pub result: CommandResult
+}
+
+/// Full crash-safe Raft consensus node driven strictly by Blood `needs` effects.
+pub struct RaftNode {
+    pub id: u64
+    pub cluster_size: u64
+    pub config: RaftConfig
+
+    // Persistent state (always written to WAL via `Storage` before replying)
+    pub current_term: u64
+    pub voted_for: Option<u64>
+    pub snapshot_index: u64
+    pub snapshot_term: u64
+    pub snapshot_data: Vec<u8>
+    pub log: Vec<LogEntry>
+
+    // Volatile state
+    pub role: Role
+    pub leader_id: Option<u64>
+    pub commit_index: u64
+    pub last_applied: u64
+    pub kv: KvStore
+    pub applied_history: Vec<AppliedEntry>
+
+    // Timers (integer nanoseconds)
+    pub election_started_ns: u64
+    pub election_deadline_ns: u64
+    pub last_heartbeat_ns: u64
+
+    // Candidate state
+    pub votes_granted: Vec<bool>
+
+    // Leader state
+    pub next_index: Vec<u64>
+    pub match_index: Vec<u64>
+}
+
+/// Create a fresh Raft node (empty WAL) and schedule its initial election timeout.
+pub fn RaftNode.new(id: u64, cluster_size: u64, config: RaftConfig) -> RaftNode needs { Clock, Rng } {
+    let now = Clock.now_ns()
+    let timeout = rng_range(config.election_timeout_min_ns, config.election_timeout_max_ns)
+    RaftNode {
+        id,
+        cluster_size,
+        config,
+        current_term: 0,
+        voted_for: .None,
+        snapshot_index: 0,
+        snapshot_term: 0,
+        snapshot_data: [],
+        log: [],
+        role: Role.Follower,
+        leader_id: .None,
+        commit_index: 0,
+        last_applied: 0,
+        kv: KvStore.new(),
+        applied_history: [],
+        election_started_ns: now,
+        election_deadline_ns: now + timeout,
+        last_heartbeat_ns: now,
+        votes_granted: Vec.filled(cluster_size, false),
+        next_index: Vec.filled(cluster_size, 1),
+        match_index: Vec.filled(cluster_size, 0),
+    }
+}
+
+/// Recover a Raft node from its binary WAL after a crash or power cut.
+/// Discards any truncated or CRC-corrupted tail records and repairs the WAL.
+pub fn RaftNode.recover(
+    id: u64,
+    cluster_size: u64,
+    config: RaftConfig,
+) -> RaftNode needs { Clock, Rng, Storage } fails { StorageError } {
+    let raw = Storage.read_wal(id)?
+    let rec = recover_wal(raw)
+    let state = rec.state
+
+    let kv = KvStore.new()
+    let snap_idx: u64 = 0
+    let snap_term: u64 = 0
+    let snap_data: Vec<u8> = []
+    if state.snapshot is .Some(snap) {
+        snap_idx = snap.last_included_index
+        snap_term = snap.last_included_term
+        snap_data = snap.data.clone()
+        kv = KvStore.decode_snapshot(snap.data) catch {
+            CodecError.Truncated | CodecError.InvalidTag | CodecError.InvalidUtf8 | CodecError.TrailingBytes | CodecError.ChecksumMismatch => {
+                fail StorageError.CorruptWal
+            }
+        }
+    }
+
+    if rec.truncated_tail {
+        let repaired = compact_wal(state)
+        Storage.replace_wal(id, repaired)?
+        Storage.sync_wal(id)?
+    }
+
+    let now = Clock.now_ns()
+    let timeout = rng_range(config.election_timeout_min_ns, config.election_timeout_max_ns)
+    RaftNode {
+        id,
+        cluster_size,
+        config,
+        current_term: state.current_term,
+        voted_for: state.voted_for,
+        snapshot_index: snap_idx,
+        snapshot_term: snap_term,
+        snapshot_data: snap_data,
+        log: state.log,
+        role: Role.Follower,
+        leader_id: .None,
+        commit_index: snap_idx,
+        last_applied: snap_idx,
+        kv,
+        applied_history: [],
+        election_started_ns: now,
+        election_deadline_ns: now + timeout,
+        last_heartbeat_ns: now,
+        votes_granted: Vec.filled(cluster_size, false),
+        next_index: Vec.filled(cluster_size, snap_idx + state.log.len() + 1),
+        match_index: Vec.filled(cluster_size, 0),
+    }
+}
+
+/// Index of the last entry in this node's log (or `snapshot_index` if log is empty).
+pub fn RaftNode.last_log_index(n: RaftNode) -> u64 {
+    n.snapshot_index + n.log.len()
+}
+
+/// Term of the last entry in this node's log (or `snapshot_term` if log is empty).
+pub fn RaftNode.last_log_term(n: RaftNode) -> u64 {
+    if n.log.is_empty() {
+        n.snapshot_term
+    } else {
+        n.log[n.log.len() - 1].term
+    }
+}
+
+/// Look up the term of the log entry at 1-based `index`, returning `.None` if
+/// compacted away or beyond the end of the log.
+pub fn RaftNode.term_at(n: RaftNode, index: u64) -> Option<u64> {
+    if index == 0 { return .Some(0) }
+    if index == n.snapshot_index { return .Some(n.snapshot_term) }
+    if index < n.snapshot_index { return .None }
+    let offset = index - n.snapshot_index - 1
+    if offset < n.log.len() {
+        .Some(n.log[offset].term)
+    } else {
+        .None
+    }
+}
+
+priv fn RaftNode.entry_at(n: RaftNode, index: u64) -> Option<LogEntry> {
+    if index <= n.snapshot_index { return .None }
+    let offset = index - n.snapshot_index - 1
+    if offset < n.log.len() {
+        .Some(n.log[offset].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn RaftNode.reset_election_timer(mut n: RaftNode) needs { Clock, Rng } {
+    let now = Clock.now_ns()
+    let timeout = rng_range(n.config.election_timeout_min_ns, n.config.election_timeout_max_ns)
+    n.election_started_ns = now
+    n.election_deadline_ns = now + timeout
+}
+
+priv fn RaftNode.persist_meta(n: RaftNode) needs { Storage } fails { StorageError } {
+    let rec = encode_wal_record(WalRecord.Meta {
+        current_term: n.current_term,
+        voted_for: n.voted_for,
+    })
+    Storage.append_wal(n.id, rec)?
+    Storage.sync_wal(n.id)?
+}
+
+priv fn RaftNode.send_rpc(n: RaftNode, to: u64, msg: RpcMessage) needs { Network } {
+    let payload = encode_rpc(msg)
+    Network.send(n.id, to, payload)
+}
+
+priv fn RaftNode.step_down(mut n: RaftNode, new_term: u64) needs { Storage } fails { StorageError } {
+    n.current_term = new_term
+    n.voted_for = .None
+    n.role = Role.Follower
+    n.leader_id = .None
+    n.votes_granted = Vec.filled(n.cluster_size, false)
+    n.persist_meta()?
+}
+
+priv fn RaftNode.quorum_size(n: RaftNode) -> u64 {
+    (n.cluster_size / 2) + 1
+}
+
+/// Apply all committed entries up to `commit_index` to the KV state machine,
+/// compacting into a snapshot when the log grows past `snapshot_threshold`.
+priv fn RaftNode.apply_committed(mut n: RaftNode) needs { Storage } fails { StorageError } {
+    while n.last_applied < n.commit_index {
+        let next_idx = n.last_applied + 1
+        if n.entry_at(next_idx) is .Some(entry) {
+            let res = n.kv.apply(entry.command)
+            n.applied_history.push(AppliedEntry {
+                index: entry.index,
+                term: entry.term,
+                command: entry.command,
+                result: res,
+            })
+            n.last_applied = next_idx
+        } else {
+            break
+        }
+    }
+
+    if n.config.snapshot_threshold > 0 && n.last_applied >= n.snapshot_index + n.config.snapshot_threshold {
+        n.take_snapshot()?
+    }
+}
+
+/// Compact the log prefix up through `last_applied` into a deterministic snapshot.
+pub fn RaftNode.take_snapshot(mut n: RaftNode) needs { Storage } fails { StorageError } {
+    if n.last_applied <= n.snapshot_index { return }
+    let snap_term = n.term_at(n.last_applied) ?? n.snapshot_term
+    let snap_data = n.kv.encode_snapshot()
+    let cut = n.last_applied
+
+    let remaining: Vec<LogEntry> = []
+    for i in 0..n.log.len() {
+        if n.log[i].index > cut {
+            remaining.push(n.log[i].clone())
+        }
+    }
+    n.snapshot_index = cut
+    n.snapshot_term = snap_term
+    n.snapshot_data = snap_data.clone()
+    n.log = remaining
+
+    let pstate = PersistedState {
+        current_term: n.current_term,
+        voted_for: n.voted_for,
+        snapshot: .Some(Snapshot {
+            last_included_index: cut,
+            last_included_term: snap_term,
+            data: snap_data,
+        }),
+        log: n.log.clone(),
+    }
+    Storage.replace_wal(n.id, compact_wal(pstate))?
+    Storage.sync_wal(n.id)?
+}
+
+/// Start a new election: increment term, vote for self, persist WAL, and broadcast `RequestVote`.
+pub fn RaftNode.start_election(mut n: RaftNode) needs { Clock, Network, Storage, Rng } fails { StorageError } {
+    n.current_term += 1
+    n.role = Role.Candidate
+    n.leader_id = .None
+    n.voted_for = .Some(n.id)
+    n.votes_granted = Vec.filled(n.cluster_size, false)
+    n.votes_granted[n.id] = true
+    n.reset_election_timer()
+    n.persist_meta()?
+
+    let last_idx = n.last_log_index()
+    let last_term = n.last_log_term()
+
+    // Single-node cluster wins immediately.
+    if n.quorum_size() <= 1 {
+        n.become_leader()?
+        return
+    }
+
+    for peer in 0..n.cluster_size {
+        if peer != n.id {
+            n.send_rpc(peer, RpcMessage.RequestVote {
+                term: n.current_term,
+                candidate_id: n.id,
+                last_log_index: last_idx,
+                last_log_term: last_term,
+            })
+        }
+    }
+}
+
+priv fn RaftNode.become_leader(mut n: RaftNode) needs { Clock, Network, Storage } fails { StorageError } {
+    n.role = Role.Leader
+    n.leader_id = .Some(n.id)
+    n.last_heartbeat_ns = Clock.now_ns()
+
+    let next_idx = n.last_log_index() + 1
+    n.next_index = Vec.filled(n.cluster_size, next_idx)
+    n.match_index = Vec.filled(n.cluster_size, 0)
+    n.match_index[n.id] = n.last_log_index()
+
+    // Append a no-op entry in the new term to safely commit any entries from prior terms.
+    let noop_entry = LogEntry {
+        index: n.last_log_index() + 1,
+        term: n.current_term,
+        command: Command.Noop,
+    }
+    n.log.push(noop_entry.clone())
+    Storage.append_wal(n.id, encode_wal_record(WalRecord.AppendEntry(noop_entry)))?
+    Storage.sync_wal(n.id)?
+    n.match_index[n.id] = n.last_log_index()
+
+    if n.quorum_size() <= 1 {
+        n.commit_index = n.last_log_index()
+        n.apply_committed()?
+    } else {
+        n.broadcast_append_entries()
+    }
+}
+
+/// Send `AppendEntries` (or `InstallSnapshot` if the peer is behind `snapshot_index`) to one peer.
+priv fn RaftNode.send_to_peer(n: RaftNode, peer: u64) needs { Network } {
+    let ni = n.next_index[peer]
+    if ni <= n.snapshot_index && n.snapshot_index > 0 {
+        n.send_rpc(peer, RpcMessage.InstallSnapshot {
+            term: n.current_term,
+            leader_id: n.id,
+            last_included_index: n.snapshot_index,
+            last_included_term: n.snapshot_term,
+            data: n.snapshot_data.clone(),
+        })
+        return
+    }
+
+    let prev_index = if ni > 0 { ni - 1 } else { 0 }
+    let prev_term = n.term_at(prev_index) ?? 0
+    let entries: Vec<LogEntry> = []
+    let last_idx = n.last_log_index()
+    let end_idx = std.num.min(last_idx, prev_index + n.config.max_entries_per_append)
+    let cur = ni
+    while cur <= end_idx {
+        if n.entry_at(cur) is .Some(e) {
+            entries.push(e)
+        }
+        cur += 1
+    }
+
+    n.send_rpc(peer, RpcMessage.AppendEntries {
+        term: n.current_term,
+        leader_id: n.id,
+        prev_log_index: prev_index,
+        prev_log_term: prev_term,
+        entries,
+        leader_commit: n.commit_index,
+    })
+}
+
+priv fn RaftNode.broadcast_append_entries(n: RaftNode) needs { Network } {
+    for peer in 0..n.cluster_size {
+        if peer != n.id {
+            n.send_to_peer(peer)
+        }
+    }
+}
+
+/// Advance the node by checking election and heartbeat timers against `Clock.now_ns()`.
+pub fn RaftNode.tick(mut n: RaftNode) needs { Clock, Network, Storage, Rng } fails { StorageError } {
+    let now = Clock.now_ns()
+    match n.role {
+        .Leader => {
+            if now >= n.last_heartbeat_ns + n.config.heartbeat_interval_ns {
+                n.last_heartbeat_ns = now
+                n.broadcast_append_entries()
+            }
+        }
+        .Follower | .Candidate => {
+            if now >= n.election_deadline_ns {
+                n.start_election()?
+            }
+        }
+    }
+}
+
+/// Propose a client command on this node. Returns `.Some(log_index)` if leader, `.None` otherwise.
+pub fn RaftNode.propose(
+    mut n: RaftNode,
+    move cmd: Command,
+) -> Option<u64> needs { Clock, Network, Storage } fails { StorageError } {
+    if n.role != Role.Leader { return .None }
+    let idx = n.last_log_index() + 1
+    let entry = LogEntry {
+        index: idx,
+        term: n.current_term,
+        command: move cmd,
+    }
+    n.log.push(entry.clone())
+    Storage.append_wal(n.id, encode_wal_record(WalRecord.AppendEntry(entry)))?
+    Storage.sync_wal(n.id)?
+    n.match_index[n.id] = idx
+    n.last_heartbeat_ns = Clock.now_ns()
+
+    if n.quorum_size() <= 1 {
+        n.commit_index = idx
+        n.apply_committed()?
+    } else {
+        n.broadcast_append_entries()
+    }
+    .Some(idx)
+}
+
+/// Handle an incoming binary-framed RPC payload from `from`.
+pub fn RaftNode.handle_raw_rpc(
+    mut n: RaftNode,
+    from: u64,
+    payload: [u8],
+) needs { Clock, Network, Storage, Rng } fails { StorageError, CodecError } {
+    let msg = decode_rpc(payload)?
+    n.handle_rpc(from, move msg)?
+}
+
+/// Handle a decoded `RpcMessage` from `from`.
+pub fn RaftNode.handle_rpc(
+    mut n: RaftNode,
+    from: u64,
+    move msg: RpcMessage,
+) needs { Clock, Network, Storage, Rng } fails { StorageError } {
+    let msg_term = msg.term()
+    if msg_term > n.current_term {
+        n.step_down(msg_term)?
+    }
+
+    match move msg {
+        .RequestVote { term, candidate_id, last_log_index, last_log_term } => {
+            n.on_request_vote(from, term, candidate_id, last_log_index, last_log_term)?
+        }
+        .RequestVoteReply { term, vote_granted } => {
+            n.on_request_vote_reply(from, term, vote_granted)?
+        }
+        .AppendEntries { term, leader_id, prev_log_index, prev_log_term, entries, leader_commit } => {
+            n.on_append_entries(from, term, leader_id, prev_log_index, prev_log_term, move entries, leader_commit)?
+        }
+        .AppendEntriesReply { term, success, match_index, conflict_index, conflict_term } => {
+            n.on_append_entries_reply(from, term, success, match_index, conflict_index, conflict_term)?
+        }
+        .InstallSnapshot { term, leader_id, last_included_index, last_included_term, data } => {
+            n.on_install_snapshot(from, term, leader_id, last_included_index, last_included_term, move data)?
+        }
+        .InstallSnapshotReply { term, success, match_index } => {
+            n.on_install_snapshot_reply(from, term, success, match_index)?
+        }
+    }
+}
+
+priv fn RaftNode.on_request_vote(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    candidate_id: u64,
+    last_log_index: u64,
+    last_log_term: u64,
+) needs { Clock, Network, Storage, Rng } fails { StorageError } {
+    if term < n.current_term {
+        n.send_rpc(from, RpcMessage.RequestVoteReply { term: n.current_term, vote_granted: false })
+        return
+    }
+
+    let can_vote = match n.voted_for {
+        .None => true
+        .Some(v) => v == candidate_id
+    }
+    let my_last_term = n.last_log_term()
+    let my_last_index = n.last_log_index()
+    let up_to_date = (last_log_term > my_last_term) || (last_log_term == my_last_term && last_log_index >= my_last_index)
+
+    if can_vote && up_to_date {
+        n.voted_for = .Some(candidate_id)
+        n.reset_election_timer()
+        n.persist_meta()?
+        n.send_rpc(from, RpcMessage.RequestVoteReply { term: n.current_term, vote_granted: true })
+    } else {
+        n.send_rpc(from, RpcMessage.RequestVoteReply { term: n.current_term, vote_granted: false })
+    }
+}
+
+priv fn RaftNode.on_request_vote_reply(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    vote_granted: bool,
+) needs { Clock, Network, Storage } fails { StorageError } {
+    if n.role != Role.Candidate || term != n.current_term || !vote_granted {
+        return
+    }
+    if from < n.votes_granted.len() {
+        n.votes_granted[from] = true
+    }
+    let count: u64 = 0
+    for i in 0..n.votes_granted.len() {
+        if n.votes_granted[i] { count += 1 }
+    }
+    if count >= n.quorum_size() {
+        n.become_leader()?
+    }
+}
+
+priv fn RaftNode.on_append_entries(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    leader_id: u64,
+    prev_log_index: u64,
+    prev_log_term: u64,
+    move entries: Vec<LogEntry>,
+    leader_commit: u64,
+) needs { Clock, Network, Storage, Rng } fails { StorageError } {
+    if term < n.current_term {
+        n.send_rpc(from, RpcMessage.AppendEntriesReply {
+            term: n.current_term,
+            success: false,
+            match_index: 0,
+            conflict_index: 0,
+            conflict_term: 0,
+        })
+        return
+    }
+
+    // Valid leader for current_term: recognize leader and reset election timer.
+    n.role = Role.Follower
+    n.leader_id = .Some(leader_id)
+    n.reset_election_timer()
+
+    let last_new_index = prev_log_index + entries.len()
+
+    // Handle AppendEntries whose prev_log_index was already compacted into our snapshot.
+    if prev_log_index < n.snapshot_index {
+        if last_new_index <= n.snapshot_index {
+            // Entire RPC is already covered by our committed snapshot.
+            n.send_rpc(from, RpcMessage.AppendEntriesReply {
+                term: n.current_term,
+                success: true,
+                match_index: n.snapshot_index,
+                conflict_index: 0,
+                conflict_term: 0,
+            })
+            return
+        }
+        // Check that the entry at snapshot_index matches our snapshot_term, then append the tail.
+        let skip = n.snapshot_index - prev_log_index
+        let mut_needed = false
+        for i in skip..entries.len() {
+            let e = entries[i]
+            if n.term_at(e.index) is .Some(existing_term) {
+                if existing_term != e.term {
+                    let keep_len = e.index - n.snapshot_index - 1
+                    n.log = n.log.slice(0, keep_len)
+                    Storage.append_wal(n.id, encode_wal_record(WalRecord.TruncateFrom(e.index)))?
+                    n.log.push(e.clone())
+                    Storage.append_wal(n.id, encode_wal_record(WalRecord.AppendEntry(e.clone())))?
+                    mut_needed = true
+                }
+            } else {
+                n.log.push(e.clone())
+                Storage.append_wal(n.id, encode_wal_record(WalRecord.AppendEntry(e.clone())))?
+                mut_needed = true
+            }
+        }
+        if mut_needed { Storage.sync_wal(n.id)? }
+        if leader_commit > n.commit_index {
+            let new_commit = std.num.min(leader_commit, last_new_index)
+            if new_commit > n.commit_index {
+                n.commit_index = new_commit
+                n.apply_committed()?
+            }
+        }
+        n.send_rpc(from, RpcMessage.AppendEntriesReply {
+            term: n.current_term,
+            success: true,
+            match_index: std.num.min(n.last_log_index(), last_new_index),
+            conflict_index: 0,
+            conflict_term: 0,
+        })
+        return
+    }
+
+    // Standard Raft consistency check with fast conflict backtracking.
+    if prev_log_index > n.last_log_index() {
+        n.send_rpc(from, RpcMessage.AppendEntriesReply {
+            term: n.current_term,
+            success: false,
+            match_index: 0,
+            conflict_index: n.last_log_index() + 1,
+            conflict_term: 0,
+        })
+        return
+    }
+
+    let local_prev_term = n.term_at(prev_log_index) ?? 0
+    if local_prev_term != prev_log_term {
+        let first_idx = prev_log_index
+        while first_idx > n.snapshot_index + 1 {
+            if n.term_at(first_idx - 1) == .Some(local_prev_term) {
+                first_idx -= 1
+            } else {
+                break
+            }
+        }
+        n.send_rpc(from, RpcMessage.AppendEntriesReply {
+            term: n.current_term,
+            success: false,
+            match_index: 0,
+            conflict_index: first_idx,
+            conflict_term: local_prev_term,
+        })
+        return
+    }
+
+    // Append any new or conflicting entries (never truncating already-matching entries).
+    let wrote_wal = false
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if n.term_at(e.index) is .Some(existing_term) {
+            if existing_term != e.term {
+                let keep_len = e.index - n.snapshot_index - 1
+                n.log = n.log.slice(0, keep_len)
+                Storage.append_wal(n.id, encode_wal_record(WalRecord.TruncateFrom(e.index)))?
+                n.log.push(e.clone())
+                Storage.append_wal(n.id, encode_wal_record(WalRecord.AppendEntry(e.clone())))?
+                wrote_wal = true
+            }
+        } else {
+            n.log.push(e.clone())
+            Storage.append_wal(n.id, encode_wal_record(WalRecord.AppendEntry(e.clone())))?
+            wrote_wal = true
+        }
+    }
+    if wrote_wal {
+        Storage.sync_wal(n.id)?
+    }
+
+    if leader_commit > n.commit_index {
+        let new_commit = std.num.min(leader_commit, last_new_index)
+        if new_commit > n.commit_index {
+            n.commit_index = new_commit
+            n.apply_committed()?
+        }
+    }
+
+    n.send_rpc(from, RpcMessage.AppendEntriesReply {
+        term: n.current_term,
+        success: true,
+        match_index: std.num.min(n.last_log_index(), last_new_index),
+        conflict_index: 0,
+        conflict_term: 0,
+    })
+}
+
+priv fn RaftNode.advance_leader_commit(mut n: RaftNode) needs { Storage } fails { StorageError } {
+    let last_idx = n.last_log_index()
+    let quorum = n.quorum_size()
+    let best = n.commit_index
+
+    let idx = n.commit_index + 1
+    while idx <= last_idx {
+        let term_ok = if n.config.inject_commit_bug {
+            true
+        } else {
+            n.term_at(idx) == .Some(n.current_term)
+        }
+        if term_ok {
+            let replicated: u64 = 0
+            for p in 0..n.cluster_size {
+                if n.match_index[p] >= idx {
+                    replicated += 1
+                }
+            }
+            if replicated >= quorum {
+                best = idx
+            }
+        }
+        idx += 1
+    }
+
+    if best > n.commit_index {
+        n.commit_index = best
+        n.apply_committed()?
+    }
+}
+
+priv fn RaftNode.on_append_entries_reply(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    success: bool,
+    match_index: u64,
+    conflict_index: u64,
+    conflict_term: u64,
+) needs { Network, Storage } fails { StorageError } {
+    if n.role != Role.Leader || term != n.current_term {
+        return
+    }
+    if from >= n.cluster_size { return }
+
+    if success {
+        if match_index > n.match_index[from] {
+            n.match_index[from] = match_index
+        }
+        if match_index + 1 > n.next_index[from] {
+            n.next_index[from] = match_index + 1
+        }
+        n.advance_leader_commit()?
+        if n.next_index[from] <= n.last_log_index() {
+            n.send_to_peer(from)
+        }
+    } else {
+        // Fast log backtracking using conflict_term / conflict_index.
+        let new_next: u64 = if conflict_term > 0 {
+            let found: u64 = 0
+            let i = n.log.len()
+            while i > 0 {
+                i -= 1
+                if n.log[i].term == conflict_term {
+                    found = n.log[i].index
+                    break
+                }
+            }
+            if found > 0 { found + 1 } else { conflict_index }
+        } else {
+            conflict_index
+        }
+        if new_next < 1 { new_next = 1 }
+        n.next_index[from] = new_next
+        n.send_to_peer(from)
+    }
+}
+
+priv fn RaftNode.on_install_snapshot(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    leader_id: u64,
+    last_included_index: u64,
+    last_included_term: u64,
+    move data: Vec<u8>,
+) needs { Clock, Network, Storage, Rng } fails { StorageError } {
+    if term < n.current_term {
+        n.send_rpc(from, RpcMessage.InstallSnapshotReply {
+            term: n.current_term,
+            success: false,
+            match_index: n.last_log_index(),
+        })
+        return
+    }
+
+    n.role = Role.Follower
+    n.leader_id = .Some(leader_id)
+    n.reset_election_timer()
+
+    if last_included_index <= n.snapshot_index || last_included_index <= n.commit_index {
+        let m = std.num.max(n.snapshot_index, n.commit_index)
+        n.send_rpc(from, RpcMessage.InstallSnapshotReply {
+            term: n.current_term,
+            success: true,
+            match_index: m,
+        })
+        return
+    }
+
+    let restored_kv = KvStore.decode_snapshot(data) catch {
+        CodecError.Truncated | CodecError.InvalidTag | CodecError.InvalidUtf8 | CodecError.TrailingBytes | CodecError.ChecksumMismatch => {
+            fail StorageError.CorruptWal
+        }
+    }
+
+    let kept: Vec<LogEntry> = []
+    for i in 0..n.log.len() {
+        if n.log[i].index > last_included_index {
+            kept.push(n.log[i].clone())
+        }
+    }
+
+    n.snapshot_index = last_included_index
+    n.snapshot_term = last_included_term
+    n.snapshot_data = data.clone()
+    n.log = kept
+    n.kv = restored_kv
+    n.commit_index = last_included_index
+    n.last_applied = last_included_index
+
+    let pstate = PersistedState {
+        current_term: n.current_term,
+        voted_for: n.voted_for,
+        snapshot: .Some(Snapshot {
+            last_included_index,
+            last_included_term,
+            data,
+        }),
+        log: n.log.clone(),
+    }
+    Storage.replace_wal(n.id, compact_wal(pstate))?
+    Storage.sync_wal(n.id)?
+
+    n.send_rpc(from, RpcMessage.InstallSnapshotReply {
+        term: n.current_term,
+        success: true,
+        match_index: last_included_index,
+    })
+}
+
+priv fn RaftNode.on_install_snapshot_reply(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    success: bool,
+    match_index: u64,
+) needs { Network, Storage } fails { StorageError } {
+    if n.role != Role.Leader || term != n.current_term || !success {
+        return
+    }
+    if from >= n.cluster_size { return }
+    if match_index > n.match_index[from] {
+        n.match_index[from] = match_index
+    }
+    if match_index + 1 > n.next_index[from] {
+        n.next_index[from] = match_index + 1
+    }
+    n.advance_leader_commit()?
+    if n.next_index[from] <= n.last_log_index() {
+        n.send_to_peer(from)
+    }
+}

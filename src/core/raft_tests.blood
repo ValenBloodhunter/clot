@@ -1,0 +1,247 @@
+namespace bloodraft.core
+
+/// Minimal in-memory harness for isolated Raft unit tests (Milestone 3).
+priv struct TestHarness {
+    pub now_ns: u64 = 0
+    pub rng: SplitMix64 = SplitMix64 { state: 1 }
+    pub outbox: Vec<Envelope> = []
+    pub wals: Vec<Vec<u8>> = []
+}
+
+priv fn TestHarness.new(cluster_size: u64, seed: u64) -> TestHarness {
+    let wals: Vec<Vec<u8>> = []
+    for _i in 0..cluster_size {
+        wals.push([])
+    }
+    TestHarness {
+        now_ns: 0,
+        rng: SplitMix64.new(seed),
+        outbox: [],
+        wals,
+    }
+}
+
+priv layer Clock.Harness(box_id: u64): Clock {
+    fn now_ns() -> u64 {
+        std.hot.with_box<TestHarness, u64>(box_id) { s => s.now_ns }
+    }
+}
+
+priv layer Rng.Harness(box_id: u64): Rng {
+    fn next_u64() -> u64 {
+        std.hot.with_box_mut<TestHarness, u64>(box_id) { mut s => s.rng.next_u64() }
+    }
+}
+
+priv layer Network.Harness(box_id: u64): Network {
+    fn send(from: u64, to: u64, payload: Vec<u8>) {
+        let msg = decode_rpc(payload) catch {
+            CodecError.Truncated | CodecError.InvalidTag | CodecError.InvalidUtf8 | CodecError.TrailingBytes | CodecError.ChecksumMismatch => return
+        }
+        std.hot.with_box_mut<TestHarness, ()>(box_id) { mut s =>
+            s.outbox.push(Envelope { from, to, msg: msg.clone() })
+        }
+    }
+}
+
+priv layer Storage.Harness(box_id: u64): Storage {
+    fn append_wal(node_id: u64, record: Vec<u8>) fails { StorageError } {
+        std.hot.with_box_mut<TestHarness, ()>(box_id) { mut s =>
+            for i in 0..record.len() {
+                s.wals[node_id].push(record[i])
+            }
+        }
+    }
+    fn sync_wal(_node_id: u64) fails { StorageError } {}
+    fn read_wal(node_id: u64) -> Vec<u8> fails { StorageError } {
+        std.hot.with_box<TestHarness, Vec<u8>>(box_id) { s => s.wals[node_id].clone() }
+    }
+    fn replace_wal(node_id: u64, data: Vec<u8>) fails { StorageError } {
+        std.hot.with_box_mut<TestHarness, ()>(box_id) { mut s =>
+            s.wals[node_id] = data.clone()
+        }
+    }
+}
+
+priv fn drain_network(
+    mut nodes: Vec<RaftNode>,
+    box_id: u64,
+) needs { Clock, Network, Storage, Rng } fails { StorageError } {
+    for _round in 0..32 {
+        let batch = std.hot.with_box_mut<TestHarness, Vec<Envelope>>(box_id) { mut s =>
+            let out = s.outbox.clone()
+            s.outbox.clear()
+            out
+        }
+        if batch.is_empty() { break }
+        for i in 0..batch.len() {
+            let env = batch[i]
+            nodes[env.to].handle_rpc(env.from, env.msg.clone())?
+        }
+    }
+}
+
+test "raft: 3-node leader election and command replication" {
+    let h = std.hot.box_new(TestHarness.new(3, 42))
+    defer std.hot.box_drop<TestHarness>(h)
+
+    provide {
+        Clock.Harness(h),
+        Rng.Harness(h),
+        Network.Harness(h),
+        Storage.Harness(h),
+    } {
+        let cfg = RaftConfig {}
+        let nodes: Vec<RaftNode> = [
+            RaftNode.new(0, 3, cfg),
+            RaftNode.new(1, 3, cfg),
+            RaftNode.new(2, 3, cfg),
+        ]
+
+        // Advance time until node 0 times out and starts election
+        std.hot.with_box_mut<TestHarness, ()>(h) { mut s => s.now_ns = nodes[0].election_deadline_ns }
+        nodes[0].tick()?
+        drain_network(mut nodes, h)?
+
+        assert nodes[0].role == Role.Leader
+        assert nodes[1].role == Role.Follower
+        assert nodes[2].role == Role.Follower
+        assert nodes[0].current_term == 1
+
+        // Propose two commands and replicate
+        let idx1 = nodes[0].propose(Command.Put { key: "k1", value: "v1", client_id: 1, seq_no: 1 })?
+        assert idx1 == .Some(2)
+        let idx2 = nodes[0].propose(Command.Put { key: "k2", value: "v2", client_id: 1, seq_no: 2 })?
+        assert idx2 == .Some(3)
+        drain_network(mut nodes, h)?
+
+        // Send one heartbeat so followers learn the updated commit_index
+        std.hot.with_box_mut<TestHarness, ()>(h) { mut s => s.now_ns += cfg.heartbeat_interval_ns }
+        nodes[0].tick()?
+        drain_network(mut nodes, h)?
+
+        for i in 0..3 {
+            assert nodes[i].commit_index == 3
+            assert nodes[i].kv.get_raw("k1") == .Some("v1")
+            assert nodes[i].kv.get_raw("k2") == .Some("v2")
+        }
+    }
+}
+
+test "raft: fast log backtracking resolves conflicting uncommitted follower log" {
+    let h = std.hot.box_new(TestHarness.new(3, 99))
+    defer std.hot.box_drop<TestHarness>(h)
+
+    provide {
+        Clock.Harness(h),
+        Rng.Harness(h),
+        Network.Harness(h),
+        Storage.Harness(h),
+    } {
+        let cfg = RaftConfig {}
+        let nodes: Vec<RaftNode> = [
+            RaftNode.new(0, 3, cfg),
+            RaftNode.new(1, 3, cfg),
+            RaftNode.new(2, 3, cfg),
+        ]
+
+        // Elect node 0 in term 1
+        std.hot.with_box_mut<TestHarness, ()>(h) { mut s => s.now_ns = nodes[0].election_deadline_ns }
+        nodes[0].tick()?
+        drain_network(mut nodes, h)?
+        assert nodes[0].role == Role.Leader
+
+        // Inject divergent uncommitted entries on follower 2 from stale term 1
+        for idx in 2..7 {
+            nodes[2].log.push(LogEntry {
+                index: idx,
+                term: 1,
+                command: Command.Put { key: "stale", value: "bad", client_id: 9, seq_no: idx },
+            })
+        }
+
+        // Elect node 0 again in term 2 with clean entries and replicate
+        nodes[0].start_election()?
+        drain_network(mut nodes, h)?
+        assert nodes[0].role == Role.Leader
+        let _ = nodes[0].propose(Command.Put { key: "good", value: "yes", client_id: 2, seq_no: 1 })?
+        drain_network(mut nodes, h)?
+        std.hot.with_box_mut<TestHarness, ()>(h) { mut s => s.now_ns += cfg.heartbeat_interval_ns }
+        nodes[0].tick()?
+        drain_network(mut nodes, h)?
+
+        assert nodes[2].kv.get_raw("stale") == .None
+        assert nodes[2].kv.get_raw("good") == .Some("yes")
+        assert nodes[2].kv.state_hash() == nodes[0].kv.state_hash()
+    }
+}
+
+test "raft: snapshot compaction and InstallSnapshot catch-up for lagging follower" {
+    let h = std.hot.box_new(TestHarness.new(3, 123))
+    defer std.hot.box_drop<TestHarness>(h)
+
+    provide {
+        Clock.Harness(h),
+        Rng.Harness(h),
+        Network.Harness(h),
+        Storage.Harness(h),
+    } {
+        let cfg = RaftConfig { snapshot_threshold: 4 }
+        let nodes: Vec<RaftNode> = [
+            RaftNode.new(0, 3, cfg),
+            RaftNode.new(1, 3, cfg),
+            RaftNode.new(2, 3, cfg),
+        ]
+
+        // Elect node 0
+        std.hot.with_box_mut<TestHarness, ()>(h) { mut s => s.now_ns = nodes[0].election_deadline_ns }
+        nodes[0].tick()?
+        drain_network(mut nodes, h)?
+        assert nodes[0].role == Role.Leader
+
+        // Isolate node 2 while nodes 0 and 1 commit 6 writes (triggering snapshot compaction)
+        for seq in 1..=6 {
+            let _ = nodes[0].propose(Command.Put {
+                key: "k$seq",
+                value: "v$seq",
+                client_id: 5,
+                seq_no: seq,
+            })?
+            for _r in 0..8 {
+                let batch = std.hot.with_box_mut<TestHarness, Vec<Envelope>>(h) { mut s =>
+                    let out = s.outbox.clone()
+                    s.outbox.clear()
+                    out
+                }
+                if batch.is_empty() { break }
+                for i in 0..batch.len() {
+                    let env = batch[i]
+                    if env.from != 2 && env.to != 2 {
+                        nodes[env.to].handle_rpc(env.from, env.msg.clone())?
+                    }
+                }
+            }
+        }
+
+        assert nodes[0].snapshot_index >= 4
+
+        // Heal node 2: leader must send InstallSnapshot and catch node 2 up completely
+        std.hot.with_box_mut<TestHarness, ()>(h) { mut s => s.now_ns += cfg.heartbeat_interval_ns }
+        nodes[0].tick()?
+        drain_network(mut nodes, h)?
+
+        assert nodes[2].snapshot_index == nodes[0].snapshot_index
+        assert nodes[2].kv.state_hash() == nodes[0].kv.state_hash()
+        assert nodes[2].kv.get_raw("k6") == .Some("v6")
+
+        // Reboot node 2 from its WAL and verify full state recovery after heartbeat
+        let rebooted = RaftNode.recover(2, 3, cfg)?
+        assert rebooted.snapshot_index == nodes[0].snapshot_index
+        assert rebooted.last_log_index() == nodes[0].last_log_index()
+        nodes[2] = rebooted
+        std.hot.with_box_mut<TestHarness, ()>(h) { mut s => s.now_ns += cfg.heartbeat_interval_ns }
+        nodes[0].tick()?
+        drain_network(mut nodes, h)?
+        assert nodes[2].kv.state_hash() == nodes[0].kv.state_hash()
+    }
+}
