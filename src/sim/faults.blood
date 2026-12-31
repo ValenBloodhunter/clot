@@ -1,0 +1,104 @@
+namespace bloodraft.sim
+
+/// Chaos fault injection schedule parameters (probabilities in permille 0..1000).
+@derive(Copy, Eq, Show)
+pub struct FaultConfig {
+    pub enabled: bool = false
+    pub crash_permille: u64 = 12
+    pub power_cut_permille: u64 = 8
+    pub restart_permille: u64 = 60
+    pub partition_permille: u64 = 18
+    pub asymmetric_permille: u64 = 15
+    pub heal_permille: u64 = 45
+    pub max_crashed_nodes: u64 = 2
+    pub max_clock_skew_ns: u64 = 15_000_000
+}
+
+/// Default aggressive chaos profile for 1,000+ seed verification runs.
+pub fn FaultConfig.chaos() -> FaultConfig {
+    FaultConfig {
+        enabled: true,
+        crash_permille: 15,
+        power_cut_permille: 10,
+        restart_permille: 80,
+        partition_permille: 20,
+        asymmetric_permille: 20,
+        heal_permille: 55,
+        max_crashed_nodes: 2,
+        max_clock_skew_ns: 20_000_000,
+    }
+}
+
+/// Discrete fault actions emitted by the deterministic chaos scheduler.
+@derive(Copy, Eq, Show)
+pub enum FaultAction {
+    None
+    CrashClean(u64)
+    CrashPowerCut(u64)
+    Restart(u64)
+    IsolateNode(u64)
+    CutAsymmetric { from: u64, to: u64 }
+    HealNetwork
+}
+
+/// Sample the next deterministic fault action for a simulation tick.
+pub fn sample_fault(
+    cfg: FaultConfig,
+    cluster_size: u64,
+    alive: [bool],
+    mut rng: bloodraft.core.SplitMix64,
+) -> FaultAction {
+    if !cfg.enabled || cluster_size < 3 { return FaultAction.None }
+
+    let crashed_count: u64 = 0
+    for i in 0..alive.len() {
+        if !alive[i] { crashed_count += 1 }
+    }
+
+    // 1. Possibly restart a crashed node
+    if crashed_count > 0 && (rng.next_u64() % 1000) < cfg.restart_permille {
+        let pick = rng.range(0, cluster_size)
+        for offset in 0..cluster_size {
+            let idx = (pick + offset) % cluster_size
+            if !alive[idx] { return FaultAction.Restart(idx) }
+        }
+    }
+
+    // 2. Possibly heal partitions
+    if (rng.next_u64() % 1000) < cfg.heal_permille {
+        return FaultAction.HealNetwork
+    }
+
+    // 3. Possibly inject a mid-WAL-write power cut
+    if crashed_count < cfg.max_crashed_nodes && (rng.next_u64() % 1000) < cfg.power_cut_permille {
+        let pick = rng.range(0, cluster_size)
+        for offset in 0..cluster_size {
+            let idx = (pick + offset) % cluster_size
+            if alive[idx] { return FaultAction.CrashPowerCut(idx) }
+        }
+    }
+
+    // 4. Possibly inject a clean node crash
+    if crashed_count < cfg.max_crashed_nodes && (rng.next_u64() % 1000) < cfg.crash_permille {
+        let pick = rng.range(0, cluster_size)
+        for offset in 0..cluster_size {
+            let idx = (pick + offset) % cluster_size
+            if alive[idx] { return FaultAction.CrashClean(idx) }
+        }
+    }
+
+    // 5. Possibly inject a symmetric isolation partition
+    if (rng.next_u64() % 1000) < cfg.partition_permille {
+        let target = rng.range(0, cluster_size)
+        return FaultAction.IsolateNode(target)
+    }
+
+    // 6. Possibly inject an asymmetric directed partition (from -> to blocked, to -> from open)
+    if (rng.next_u64() % 1000) < cfg.asymmetric_permille {
+        let from = rng.range(0, cluster_size)
+        let to = (from + 1 + rng.range(0, cluster_size - 1)) % cluster_size
+        return FaultAction.CutAsymmetric { from, to }
+    }
+
+    FaultAction.None
+}

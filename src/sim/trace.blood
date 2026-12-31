@@ -1,0 +1,89 @@
+namespace bloodraft.sim
+
+/// Compact per-node state snapshot for deterministic trace replay and UI rendering.
+@derive(Eq, Show)
+pub struct NodeSnapshot {
+    pub id: u64
+    pub role: bloodraft.core.Role
+    pub alive: bool
+    pub term: u64
+    pub commit_index: u64
+    pub last_applied: u64
+    pub snapshot_index: u64
+    pub last_log_index: u64
+    /// Election timer progress in `[0, 1000]` permille (integer math, zero floats).
+    pub election_progress_permille: u64
+    /// Terms of the last up to 16 log entries (for live UI log strips).
+    pub recent_log_terms: Vec<u64>
+    /// Starting 1-based log index of `recent_log_terms[0]`.
+    pub recent_log_base: u64
+    pub kv_hash: u64
+}
+
+/// Compact in-flight packet snapshot for animated UI rendering.
+@derive(Copy, Eq, Show)
+pub struct PacketSnapshot {
+    pub id: u64
+    pub from: u64
+    pub to: u64
+    pub kind_tag: u8
+    /// Interpolation progress in `[0, 1000]` permille (integer math).
+    pub progress_permille: u64
+    pub dropped: bool
+}
+
+/// Single-tick cluster trace frame consumed by CLI replay and both Native/WASM UIs.
+@derive(Eq, Show)
+pub struct TraceFrame {
+    pub tick: u64
+    pub now_ns: u64
+    pub nodes: Vec<NodeSnapshot>
+    pub packets: Vec<PacketSnapshot>
+    pub links: Vec<bool>
+    pub total_commits: u64
+    pub last_fault: FaultAction
+}
+
+/// Accumulates a bit-exact 64-bit trace hash and optional full frame history.
+pub struct TraceRecorder {
+    pub enabled: bool
+    pub trace_hash: u64
+    pub event_count: u64
+    pub frames: Vec<TraceFrame>
+}
+
+pub fn TraceRecorder.new(record_frames: bool) -> TraceRecorder {
+    TraceRecorder {
+        enabled: record_frames,
+        trace_hash: bloodraft.core.FNV1A_OFFSET,
+        event_count: 0,
+        frames: [],
+    }
+}
+
+pub fn TraceRecorder.record_tick(mut tr: TraceRecorder, frame: TraceFrame) {
+    let h = tr.trace_hash
+    h = bloodraft.core.fnv1a_64_u64(h, frame.tick)
+    h = bloodraft.core.fnv1a_64_u64(h, frame.now_ns)
+    h = bloodraft.core.fnv1a_64_u64(h, frame.total_commits)
+    for i in 0..frame.nodes.len() {
+        let n = frame.nodes[i]
+        let role_num: u64 = match n.role {
+            .Follower => 0
+            .Candidate => 1
+            .Leader => 2
+        }
+        h = bloodraft.core.fnv1a_64_u64(h, n.id)
+        h = bloodraft.core.fnv1a_64_u64(h, role_num)
+        h = bloodraft.core.fnv1a_64_u64(h, if n.alive { 1 } else { 0 })
+        h = bloodraft.core.fnv1a_64_u64(h, n.term)
+        h = bloodraft.core.fnv1a_64_u64(h, n.commit_index)
+        h = bloodraft.core.fnv1a_64_u64(h, n.last_log_index)
+        h = bloodraft.core.fnv1a_64_u64(h, n.kv_hash)
+    }
+    tr.trace_hash = h
+    tr.event_count += 1
+    if tr.enabled {
+        tr.frames.push(frame.clone())
+    }
+}

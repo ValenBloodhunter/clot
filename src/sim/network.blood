@@ -1,0 +1,200 @@
+namespace bloodraft.sim
+
+/// Configuration for the deterministic virtual network (all latencies in integer ns).
+@derive(Copy, Eq, Show)
+pub struct NetConfig {
+    pub min_latency_ns: u64 = 5_000_000
+    pub max_latency_ns: u64 = 35_000_000
+    pub drop_pct: u64 = 0
+    pub dup_pct: u64 = 0
+    pub reorder_pct: u64 = 0
+}
+
+/// An in-flight binary-framed RPC packet on the virtual network.
+@derive(Eq, Show)
+pub struct InFlightPacket {
+    pub id: u64
+    pub from: u64
+    pub to: u64
+    pub kind_tag: u8
+    pub payload: Vec<u8>
+    pub sent_ns: u64
+    pub deliver_ns: u64
+    pub dropped: bool
+}
+
+/// Deterministic virtual network supporting latency, jitter, drops, duplication,
+/// reordering, and both symmetric and asymmetric partitions.
+pub struct VirtualNetwork {
+    pub cluster_size: u64
+    pub config: NetConfig
+    /// Row-major `N * N` directed connectivity matrix (`links[from * N + to]`).
+    pub links: Vec<bool>
+    pub packets: Vec<InFlightPacket>
+    pub next_packet_id: u64
+    pub total_sent: u64
+    pub total_delivered: u64
+    pub total_dropped: u64
+    pub total_duplicated: u64
+}
+
+pub fn VirtualNetwork.new(cluster_size: u64, config: NetConfig) -> VirtualNetwork {
+    VirtualNetwork {
+        cluster_size,
+        config,
+        links: Vec.filled(cluster_size * cluster_size, true),
+        packets: [],
+        next_packet_id: 1,
+        total_sent: 0,
+        total_delivered: 0,
+        total_dropped: 0,
+        total_duplicated: 0,
+    }
+}
+
+pub fn VirtualNetwork.is_connected(net: VirtualNetwork, from: u64, to: u64) -> bool {
+    if from >= net.cluster_size || to >= net.cluster_size { return false }
+    net.links[from * net.cluster_size + to]
+}
+
+/// Cut a directed link `from -> to` (supports asymmetric partitions).
+pub fn VirtualNetwork.cut_directed(mut net: VirtualNetwork, from: u64, to: u64) {
+    if from < net.cluster_size && to < net.cluster_size {
+        net.links[from * net.cluster_size + to] = false
+    }
+}
+
+/// Heal a directed link `from -> to`.
+pub fn VirtualNetwork.heal_directed(mut net: VirtualNetwork, from: u64, to: u64) {
+    if from < net.cluster_size && to < net.cluster_size {
+        net.links[from * net.cluster_size + to] = true
+    }
+}
+
+/// Toggle a bidirectional link between nodes `a` and `b`.
+pub fn VirtualNetwork.toggle_link(mut net: VirtualNetwork, a: u64, b: u64) -> bool {
+    if a >= net.cluster_size || b >= net.cluster_size { return false }
+    let connected = net.is_connected(a, b) && net.is_connected(b, a)
+    let next = !connected
+    net.links[a * net.cluster_size + b] = next
+    net.links[b * net.cluster_size + a] = next
+    next
+}
+
+/// Isolate a single node symmetrically from all peers.
+pub fn VirtualNetwork.isolate_node(mut net: VirtualNetwork, node_id: u64) {
+    for p in 0..net.cluster_size {
+        if p != node_id {
+            net.cut_directed(node_id, p)
+            net.cut_directed(p, node_id)
+        }
+    }
+}
+
+/// Heal all directed links across the entire cluster.
+pub fn VirtualNetwork.heal_all(mut net: VirtualNetwork) {
+    for i in 0..net.links.len() {
+        net.links[i] = true
+    }
+}
+
+/// Enqueue a binary-framed RPC onto the virtual network using `rng`.
+pub fn VirtualNetwork.enqueue(
+    mut net: VirtualNetwork,
+    from: u64,
+    to: u64,
+    payload: Vec<u8>,
+    now_ns: u64,
+    mut rng: bloodraft.core.SplitMix64,
+) {
+    net.total_sent += 1
+    let kind_tag: u8 = match try bloodraft.core.decode_rpc(payload) {
+        .Ok(m) => m.kind_tag()
+        .Err(_) => 0
+    }
+
+    let base_lat = rng.range(net.config.min_latency_ns, net.config.max_latency_ns + 1)
+    let blocked = !net.is_connected(from, to)
+    let random_drop = rng.chance_pct(net.config.drop_pct)
+
+    if blocked || random_drop {
+        net.total_dropped += 1
+        let pkt_id = net.next_packet_id
+        net.next_packet_id += 1
+        // Retain dropped packet briefly (half latency) so trace/UI can render a drop flash.
+        let drop_ttl = std.num.max(base_lat / 2, 10_000_000)
+        net.packets.push(InFlightPacket {
+            id: pkt_id,
+            from,
+            to,
+            kind_tag,
+            payload: [],
+            sent_ns: now_ns,
+            deliver_ns: now_ns + drop_ttl,
+            dropped: true,
+        })
+        return
+    }
+
+    let extra_reorder: u64 = if rng.chance_pct(net.config.reorder_pct) {
+        rng.range(net.config.min_latency_ns, net.config.max_latency_ns * 2 + 1)
+    } else {
+        0
+    }
+
+    let pkt_id = net.next_packet_id
+    net.next_packet_id += 1
+    net.packets.push(InFlightPacket {
+        id: pkt_id,
+        from,
+        to,
+        kind_tag,
+        payload: payload.clone(),
+        sent_ns: now_ns,
+        deliver_ns: now_ns + base_lat + extra_reorder,
+        dropped: false,
+    })
+
+    if rng.chance_pct(net.config.dup_pct) {
+        net.total_duplicated += 1
+        let dup_id = net.next_packet_id
+        net.next_packet_id += 1
+        let dup_lat = rng.range(net.config.min_latency_ns, net.config.max_latency_ns * 2 + 1)
+        net.packets.push(InFlightPacket {
+            id: dup_id,
+            from,
+            to,
+            kind_tag,
+            payload: payload.clone(),
+            sent_ns: now_ns,
+            deliver_ns: now_ns + dup_lat,
+            dropped: false,
+        })
+    }
+}
+
+/// Pop all non-dropped packets with `deliver_ns <= now_ns` in deterministic `(deliver_ns, id)` order,
+/// and garbage-collect expired dropped packets.
+pub fn VirtualNetwork.pop_ready(mut net: VirtualNetwork, now_ns: u64) -> Vec<InFlightPacket> {
+    let ready: Vec<InFlightPacket> = []
+    let remaining: Vec<InFlightPacket> = []
+
+    for i in 0..net.packets.len() {
+        let p = net.packets[i]
+        if p.deliver_ns <= now_ns {
+            if !p.dropped {
+                net.total_delivered += 1
+                ready.push(p.clone())
+            }
+        } else {
+            remaining.push(p.clone())
+        }
+    }
+    net.packets = remaining
+
+    ready.sort_by { a, b =>
+        let c = a.deliver_ns.cmp(b.deliver_ns)
+        if c == Ordering.Equal { a.id.cmp(b.id) } else { c }
+    }
+    ready
+}

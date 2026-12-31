@@ -1,0 +1,97 @@
+namespace bloodraft.sim
+
+priv fn run_chaotic_scenario(seed: u64) -> (u64, u64, u64) {
+    let cfg = SimConfig {
+        seed,
+        cluster_size: 5,
+        net: NetConfig {
+            min_latency_ns: 5_000_000,
+            max_latency_ns: 30_000_000,
+            drop_pct: 8,
+            dup_pct: 5,
+            reorder_pct: 10,
+        },
+        faults: FaultConfig.chaos(),
+        record_frames: false,
+    }
+    let sim = SimCluster.new(cfg)
+    let seq: u64 = 1
+    for t in 0..160 {
+        sim.step()
+        if t % 12 == 0 {
+            let _ = sim.submit(bloodraft.core.Command.Put {
+                key: "k${seq % 5}",
+                value: "v$seq",
+                client_id: 1,
+                seq_no: seq,
+            })
+            seq += 1
+        }
+    }
+    let digest = sim.state_digest()
+    let trace_h = sim.trace.trace_hash
+    let events = sim.trace.event_count
+    SimCluster.close(move sim)
+    (digest, trace_h, events)
+}
+
+test "sim: single-seed determinism produces bit-exact identical traces and state hashes" {
+    let (d1, t1, e1) = run_chaotic_scenario(0xDEADBEEF_CAFE0001)
+    let (d2, t2, e2) = run_chaotic_scenario(0xDEADBEEF_CAFE0001)
+    assert d1 == d2
+    assert t1 == t2
+    assert e1 == e2
+
+    // Different seed must diverge
+    let (d3, _t3, _e3) = run_chaotic_scenario(0xDEADBEEF_CAFE0002)
+    assert d1 != d3
+}
+
+test "sim: 5-node cluster elects leader, survives leader kill + power cut, and converges" {
+    let cfg = SimConfig {
+        seed: 777,
+        cluster_size: 5,
+        net: NetConfig { drop_pct: 2, dup_pct: 2, reorder_pct: 5 },
+        faults: FaultConfig { enabled: false },
+    }
+    let sim = SimCluster.new(cfg)
+
+    // 1. Elect initial leader
+    sim.run_ticks(60)
+    let leader1 = sim.find_leader()
+    assert leader1 is .Some(_)
+
+    // 2. Submit writes and replicate
+    let _ = sim.submit(bloodraft.core.Command.Put { key: "alpha", value: "1", client_id: 1, seq_no: 1 })
+    sim.run_ticks(30)
+
+    // 3. Power-cut the leader!
+    if leader1 is .Some(lid) {
+        sim.crash_node(lid, true)
+    }
+
+    // 4. Remaining 4 nodes elect a new leader and commit more writes
+    sim.run_ticks(120)
+    let leader2 = sim.find_leader()
+    assert leader2 is .Some(_)
+    assert leader2 != leader1
+
+    let beta_idx = sim.submit(bloodraft.core.Command.Put { key: "beta", value: "2", client_id: 1, seq_no: 2 })
+    assert beta_idx is .Some(_)
+    sim.run_ticks(80)
+
+    // 5. Restart the power-cut old leader and verify full convergence
+    if leader1 is .Some(lid) {
+        sim.restart_node(lid)
+    }
+    sim.run_ticks(100)
+
+    let expected_hash = sim.nodes[0].kv.state_hash()
+    for i in 0..5 {
+        assert sim.nodes[i].kv.get_raw("alpha") == .Some("1")
+        assert sim.nodes[i].kv.get_raw("beta") == .Some("2")
+        assert sim.nodes[i].kv.state_hash() == expected_hash
+    }
+
+    SimCluster.close(move sim)
+}
