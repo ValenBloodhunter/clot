@@ -1,0 +1,164 @@
+namespace bloodraft.verify
+
+/// Structured description of any violated Raft safety, liveness, or linearizability invariant.
+@derive(Eq, Show)
+pub enum InvariantViolation {
+    ElectionSafety { term: u64, leader_a: u64, leader_b: u64 }
+    LogMatching { node_a: u64, node_b: u64, index: u64, term_a: u64, term_b: u64 }
+    LeaderCompleteness { leader_id: u64, leader_term: u64, missing_index: u64, expected_term: u64 }
+    StateMachineSafety { node_a: u64, node_b: u64, index: u64 }
+    LivenessTimeout { ticks_waited: u64 }
+    LinearizabilityViolation { op_id: u64, detail: str }
+}
+
+/// 1. Election Safety: at most one leader can be elected in any given term across the timeline.
+pub fn check_election_safety(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+    let seen = sim.leaders_seen
+    for i in 0..seen.len() {
+        for j in (i + 1)..seen.len() {
+            if seen[i].term == seen[j].term && seen[i].leader_id != seen[j].leader_id {
+                return .Some(InvariantViolation.ElectionSafety {
+                    term: seen[i].term,
+                    leader_a: seen[i].leader_id,
+                    leader_b: seen[j].leader_id,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// 2. Log Matching: if two logs contain an entry with the same index and term,
+/// then the logs are identical in all preceding overlapping entries.
+pub fn check_log_matching(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+    let n = sim.nodes.len()
+    for a in 0..n {
+        for b in (a + 1)..n {
+            let na = sim.nodes[a]
+            let nb = sim.nodes[b]
+            let lo = std.num.max(na.snapshot_index, nb.snapshot_index) + 1
+            let hi = std.num.min(na.last_log_index(), nb.last_log_index())
+            if lo > hi { continue }
+
+            // Find the highest overlapping index where both logs agree on term.
+            let matched_at: u64 = 0
+            let idx = hi
+            while idx >= lo {
+                let ta = na.term_at(idx) ?? 0
+                let tb = nb.term_at(idx) ?? 0
+                if ta > 0 && ta == tb {
+                    matched_at = idx
+                    break
+                }
+                if idx == lo { break }
+                idx -= 1
+            }
+
+            if matched_at > 0 {
+                let cur = lo
+                while cur <= matched_at {
+                    let ea = na.log[cur - na.snapshot_index - 1]
+                    let eb = nb.log[cur - nb.snapshot_index - 1]
+                    if ea.term != eb.term || ea.command != eb.command {
+                        return .Some(InvariantViolation.LogMatching {
+                            node_a: a,
+                            node_b: b,
+                            index: cur,
+                            term_a: ea.term,
+                            term_b: eb.term,
+                        })
+                    }
+                    cur += 1
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// 3. Leader Completeness: every entry committed in a previous term must be present
+/// in the log (or compacted snapshot) of every leader elected in a higher term.
+pub fn check_leader_completeness(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+    let committed_keys = sim.committed_by_index.keys_view()
+    for i in 0..sim.nodes.len() {
+        if !sim.alive[i] { continue }
+        let node = sim.nodes[i]
+        if node.role != bloodraft.core.Role.Leader { continue }
+
+        for k in 0..committed_keys.len() {
+            let idx = committed_keys[k]
+            if sim.committed_by_index.lookup(idx) is .Some(rec) {
+                if rec.term < node.current_term {
+                    if idx <= node.snapshot_index {
+                        // Already compacted into leader's committed snapshot.
+                        continue
+                    }
+                    if node.term_at(idx) != .Some(rec.term) {
+                        return .Some(InvariantViolation.LeaderCompleteness {
+                            leader_id: node.id,
+                            leader_term: node.current_term,
+                            missing_index: idx,
+                            expected_term: rec.term,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// 4. State Machine Safety: no two servers ever apply different commands at the same
+/// log index, and any two alive servers with the same `last_applied` have identical KV state hashes.
+pub fn check_state_machine_safety(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+    let n = sim.nodes.len()
+    for a in 0..n {
+        for b in (a + 1)..n {
+            let na = sim.nodes[a]
+            let nb = sim.nodes[b]
+
+            if sim.alive[a] && sim.alive[b] && na.last_applied == nb.last_applied {
+                if na.kv.state_hash() != nb.kv.state_hash() {
+                    return .Some(InvariantViolation.StateMachineSafety {
+                        node_a: a,
+                        node_b: b,
+                        index: na.last_applied,
+                    })
+                }
+            }
+
+            // Compare overlapping applied_history entries by index
+            let ia: u64 = 0
+            let ib: u64 = 0
+            while ia < na.applied_history.len() && ib < nb.applied_history.len() {
+                let ea = na.applied_history[ia]
+                let eb = nb.applied_history[ib]
+                if ea.index == eb.index {
+                    if ea.term != eb.term || ea.command != eb.command || ea.result != eb.result {
+                        return .Some(InvariantViolation.StateMachineSafety {
+                            node_a: a,
+                            node_b: b,
+                            index: ea.index,
+                        })
+                    }
+                    ia += 1
+                    ib += 1
+                } else if ea.index < eb.index {
+                    ia += 1
+                } else {
+                    ib += 1
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Run all 4 core Raft safety invariants on the current cluster state.
+pub fn check_all_safety(sim: bloodraft.sim.SimCluster) -> Option<InvariantViolation> {
+    if check_election_safety(sim) is .Some(v) { return .Some(v) }
+    if check_log_matching(sim) is .Some(v) { return .Some(v) }
+    if check_leader_completeness(sim) is .Some(v) { return .Some(v) }
+    if check_state_machine_safety(sim) is .Some(v) { return .Some(v) }
+    .None
+}

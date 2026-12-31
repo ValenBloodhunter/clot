@@ -1,0 +1,108 @@
+namespace bloodraft.verify
+
+/// Single client operation tracked across its lifetime for linearizability checking.
+@derive(Eq, Show)
+pub struct ClientOp {
+    pub op_id: u64
+    pub cmd: bloodraft.core.Command
+    pub invoke_tick: u64
+    pub complete_tick: u64
+    pub commit_index: u64
+    pub observed: Option<bloodraft.core.CommandResult>
+}
+
+/// Records client operations submitted during a simulation run and observes their completions.
+pub struct HistoryRecorder {
+    pub ops: Vec<ClientOp>
+    pub next_op_id: u64
+}
+
+pub fn HistoryRecorder.new() -> HistoryRecorder {
+    HistoryRecorder { ops: [], next_op_id: 1 }
+}
+
+/// Record a submitted command that was accepted by a leader at `log_index`.
+pub fn HistoryRecorder.record_invoke(
+    mut rec: HistoryRecorder,
+    move cmd: bloodraft.core.Command,
+    invoke_tick: u64,
+    log_index: u64,
+) -> u64 {
+    let op_id = rec.next_op_id
+    rec.next_op_id += 1
+    rec.ops.push(ClientOp {
+        op_id,
+        cmd: move cmd,
+        invoke_tick,
+        complete_tick: 0,
+        commit_index: log_index,
+        observed: .None,
+    })
+    op_id
+}
+
+/// Scan alive nodes to mark any pending operations whose `(commit_index, command)` has been applied.
+pub fn HistoryRecorder.poll_completions(mut rec: HistoryRecorder, sim: bloodraft.sim.SimCluster) {
+    for i in 0..rec.ops.len() {
+        if rec.ops[i].observed is .Some(_) { continue }
+        let target_idx = rec.ops[i].commit_index
+        let target_cmd = rec.ops[i].cmd
+
+        for nid in 0..sim.nodes.len() {
+            if !sim.alive[nid] { continue }
+            let hist = sim.nodes[nid].applied_history
+            for h in 0..hist.len() {
+                if hist[h].index == target_idx && hist[h].command == target_cmd {
+                    rec.ops[i].observed = .Some(hist[h].result.clone())
+                    rec.ops[i].complete_tick = sim.tick_count
+                    break
+                }
+            }
+            if rec.ops[i].observed is .Some(_) { break }
+        }
+    }
+}
+
+/// Verify strict linearizability over all completed operations:
+/// 1. Real-time precedence: if `A.complete_tick < B.invoke_tick`, then `A.commit_index < B.commit_index`.
+/// 2. Sequential specification: replaying completed operations in `commit_index` order on a fresh
+///    reference `KvStore` reproduces every single observed `CommandResult` (zero stale reads).
+pub fn check_linearizability(ops: [ClientOp]) -> Option<InvariantViolation> {
+    let completed: Vec<ClientOp> = []
+    for i in 0..ops.len() {
+        if ops[i].observed is .Some(_) {
+            completed.push(ops[i].clone())
+        }
+    }
+
+    // Check real-time precedence across all pairs of completed operations.
+    for a in 0..completed.len() {
+        for b in 0..completed.len() {
+            if a == b { continue }
+            if completed[a].complete_tick < completed[b].invoke_tick {
+                if completed[a].commit_index >= completed[b].commit_index {
+                    return .Some(InvariantViolation.LinearizabilityViolation {
+                        op_id: completed[b].op_id,
+                        detail: "real-time precedence violated",
+                    })
+                }
+            }
+        }
+    }
+
+    // Sort by commit_index (the Raft linearization order) and replay against a reference KvStore.
+    completed.sort_by { a, b => a.commit_index.cmp(b.commit_index) }
+    let ref_kv = bloodraft.core.KvStore.new()
+    for i in 0..completed.len() {
+        let op = completed[i]
+        let expected_res = ref_kv.apply(op.cmd)
+        if op.observed != .Some(expected_res) {
+            return .Some(InvariantViolation.LinearizabilityViolation {
+                op_id: op.op_id,
+                detail: "observed result diverged from linearizable KV specification",
+            })
+        }
+    }
+
+    .None
+}
